@@ -13,7 +13,10 @@ Gem::Specification.new do |spec|
                        "engines, swaps models, and serves the OpenAI wire"
   spec.executables   = ["space-inference-gateway"]
 
-  spec.required_ruby_version = ">= 4.0"
+  # 4.0.10 floor (2026-11-28): 4.0.9 and earlier carry a critical
+  # vulnerability — refuse to install on vulnerable rubies outright, not
+  # just document the preference.
+  spec.required_ruby_version = ">= 4.0.10"
 
   spec.add_dependency "async",         "~> 2.0"
   spec.add_dependency "async-http",    "~> 0.75"
