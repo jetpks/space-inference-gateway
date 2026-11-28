@@ -6,6 +6,17 @@
 # `venv` for mlx is the python interpreter; for optiq and mlx-vlm it is the
 # engine's console-script binary path, invoked directly. All may start with
 # `~` (expanded to HOME by the registry).
+#
+# `max_streams` (optional, Integer >= 1, default 1) caps an alias's in-flight
+# generations — streaming AND buffered — enforced atomically with the
+# active/swap decision. Beyond the cap the gateway answers 429
+# rate_limit_error immediately instead of queueing behind the live stream
+# (the 2026-11-28 shakedown fix: queueing wedged kquest sessions behind
+# abandoned upstreams). Default 1 matches the single-stream engines (mlx-vlm
+# concurrent1 arms; TensorFold flash-next pins --parallel 1 on Metal).
+# Raise it per alias ONLY with an engine that actually serves the overlap
+# (mlx-vlm max_num_seqs, mlx continuous batching) — the children, not the
+# gateway, remain the real concurrency limit.
 default: qwen3.8-27b-mxfp8-concurrent1
 
 models:

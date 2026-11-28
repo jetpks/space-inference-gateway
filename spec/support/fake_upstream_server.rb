@@ -21,12 +21,21 @@ module FakeUpstreamServer
   # request head (request line + headers) is exposed via last_head so specs
   # can assert on the upstream wire — e.g. the streaming leg's authorization
   # header discipline.
+  #
+  # Concurrency note (2026-11-28 shakedown): connections are accepted by ONE
+  # sequential accept loop, dispatched to the registered scripts in FIFO
+  # order. Two concurrent `accept` blocks must not each block in
+  # TCPServer#accept — whichever fiber wins the kqueue wakeup is
+  # nondeterministic, so the Nth connection can land on the wrong script,
+  # silently cross-assigning per-stream test fixtures.
   class RawUpstream
     def initialize(task)
       @task         = task
       @server       = TCPServer.new("127.0.0.1", 0)
       @port         = @server.local_address.ip_port
-      @accept_tasks = []
+      @scripts      = []
+      @accept_task  = nil
+      @conn_tasks   = []
       @last_head    = nil
     end
 
@@ -36,16 +45,13 @@ module FakeUpstreamServer
       "http://127.0.0.1:#{@port}"
     end
 
-    # Accepts exactly one connection, drains the request head, then yields
-    # the raw socket to the block to script the response. Callable more than
-    # once per instance — each call gets its own tracked accept task, so
-    # #stop tears all of them down, not just the most recent.
-    def accept
-      @accept_tasks << @task.async do
-        sock = @server.accept
-        @last_head = drain_request_head(sock)
-        yield sock
-      end
+    # Registers a response script and returns immediately. The next
+    # connection this upstream receives is drained (request head) and handed
+    # to the block in registration order — call twice for two deterministic
+    # connections.
+    def accept(&script)
+      @scripts << script
+      start_accept_loop
     end
 
     # Blocks (bounded by timeout) until a read on sock returns EOF, proving
@@ -57,11 +63,27 @@ module FakeUpstreamServer
     end
 
     def stop
-      @accept_tasks.each(&:stop)
+      @accept_task&.stop
+      @conn_tasks.each(&:stop)
       @server.close
     end
 
     private
+
+    # One fiber accepting connections, one at a time, matching each to the
+    # oldest unserved script; each script's body runs in its own tracked
+    # child task so #stop tears them all down.
+    def start_accept_loop
+      return if @accept_task
+
+      @accept_task = @task.async do
+        while (script = @scripts.shift)
+          sock = @server.accept
+          @last_head = drain_request_head(sock)
+          @conn_tasks << @task.async { script.call(sock) }
+        end
+      end
+    end
 
     def drain_request_head(sock)
       head = +""
@@ -116,7 +138,16 @@ module FakeUpstreamServer
     def running? = true
     def start(_alias_name) = Success(nil)
     def stop = nil
-    def swap(to:) = Success(to)
+
+    # Honest like the real supervisor: a swap changes the active alias, so a
+    # follow-up request for the swapped-to alias takes the matching-alias path
+    # (admission/capacity), not the swap path (busy). The pre-fix fake kept
+    # the original alias forever, silently mis-routing any spec that swapped.
+    def swap(to:)
+      self.active_alias = to
+      Success(to)
+    end
+
     # The metrics gauge polls the live child's pid; a fake has none.
     def pid = nil
   end

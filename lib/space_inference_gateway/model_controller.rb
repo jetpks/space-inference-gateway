@@ -20,12 +20,24 @@ module SpaceInferenceGateway
     # (mid-stream idle timeout) never touches it — see App::StreamBody.
     ZOMBIE_RESTART_THRESHOLD = Integer(ENV.fetch("ZOMBIE_RESTART_THRESHOLD", "2"))
 
+    # Default per-alias in-flight generation limit (see #reserve_generation).
+    DEFAULT_MAX_STREAMS = 1
+
     attr_reader :registry
 
     def initialize(registry:, supervisor:)
       @registry            = registry
       @supervisor          = supervisor
-      @active_generations  = 0
+      # Generation bookkeeping (2026-11-28 shakedown): a token → alias map,
+      # not a bare counter. A counter leaks permanently when a release never
+      # fires (client gone mid-stream, wedged teardown); a token set is
+      # self-healing — every engine teardown (unload, stop, zombie restart)
+      # clears it (a killed child has no generations), and a late release of
+      # a cleared token is a no-op instead of driving the count negative.
+      # Swap-busy is "the set is non-empty"; per-alias admission is "the
+      # set has reached the alias's max_streams".
+      @generations         = {}
+      @generation_seq      = 0
       @zombie_streak       = 0
       # Serializes every engine-transition decision (active/busy check +
       # swap + generation reservation) so they are atomic with respect to
@@ -78,11 +90,16 @@ module SpaceInferenceGateway
       @transition_gate.acquire { ensure_active_locked(alias_name, reserve: reserve) }
     end
 
-    # Stop the supervisor; return UNLOAD_RESPONSE-shaped Success.
+    # Stop the supervisor; return UNLOAD_RESPONSE-shaped Success. The killed
+    # child's in-flight generations are dead — their bookkeeping goes with it
+    # (any late release of a cleared token is a no-op, never a decrement).
     def unload(provided_path = nil)
       entry = @registry.resolve(@supervisor.active_alias)
       path  = entry&.fetch(:gguf, nil) || entry&.fetch(:model_path, nil) || provided_path.to_s
-      @transition_gate.acquire { @supervisor.stop }
+      @transition_gate.acquire do
+        @supervisor.stop
+        clear_generations
+      end
       Metrics::SWAP_RESULTS.increment(labels: { operation: "unload", result: "success" })
       Success({ "status" => "unloaded", "model_path" => path })
     end
@@ -90,7 +107,10 @@ module SpaceInferenceGateway
     # Tears down the running engine for process shutdown (SIGTERM/SIGINT —
     # see bin/space-inference-gateway).
     def stop_engine
-      @transition_gate.acquire { @supervisor.stop }
+      @transition_gate.acquire do
+        @supervisor.stop
+        clear_generations
+      end
     end
 
     # Synthesize readiness from supervisor state (LOAD_PROGRESS-schema-valid).
@@ -102,21 +122,36 @@ module SpaceInferenceGateway
       end
     end
 
-    def begin_generation
-      @active_generations += 1
-      Metrics::ACTIVE_GENERATIONS.increment
+    # Reserves a generation slot against alias_name (default: the active
+    # child). Returns the token the caller must hand to #end_generation —
+    # exactly once; a double release is a no-op.
+    def begin_generation(alias_name = @supervisor.active_alias)
+      @generation_seq += 1
+      @generations[@generation_seq] = alias_name
+      Metrics::ACTIVE_GENERATIONS.set(@generations.size)
+      @generation_seq
     end
 
-    def end_generation
-      @active_generations -= 1
-      Metrics::ACTIVE_GENERATIONS.decrement
+    # Releases the slot reserved by #begin_generation. Idempotent: a token
+    # already released or cleared by an engine teardown is a no-op, so a
+    # racing StreamBody#close can never drive the gauge negative. (key? first,
+    # then delete — Hash#delete returns the deleted VALUE, which is falsy for a
+    # nil alias reservation and would masquerade as "not found"; and with no
+    # checkpoint between them the pair is atomic in the reactor.)
+    def end_generation(token)
+      return unless @generations.key?(token)
+
+      @generations.delete(token)
+      Metrics::ACTIVE_GENERATIONS.set(@generations.size)
     end
 
-    def with_generation
-      begin_generation
+    # with_generation for callers that bracket the pair themselves (the
+    # buffered test-seam path): reserves, yields, releases.
+    def with_generation(alias_name = @supervisor.active_alias)
+      token = begin_generation(alias_name)
       yield
     ensure
-      end_generation
+      end_generation(token)
     end
 
     # Resets the zombie-failure streak — any generation that receives a real
@@ -149,8 +184,7 @@ module SpaceInferenceGateway
 
     def ensure_running_default(reserve:)
       if @supervisor.running?
-        begin_generation if reserve
-        return Success()
+        return reserve ? reserve_generation(@supervisor.active_alias) : Success(nil)
       end
 
       ensure_active_locked(@registry.default_alias, reserve: reserve)
@@ -164,20 +198,49 @@ module SpaceInferenceGateway
     # engine that gained a real generation while it waited its turn.
     def ensure_active_locked(alias_name, reserve:)
       if @supervisor.active_alias == alias_name && @supervisor.running?
-        begin_generation if reserve
-        return Success()
+        return reserve ? reserve_generation(alias_name) : Success(nil)
       end
-      return Failure(:busy) if @active_generations.positive?
+      return Failure(:busy) unless @generations.empty?
 
       result = map_supervisor_result(@supervisor.swap(to: alias_name))
       record_swap_metric("load", result)
-      begin_generation if reserve && result.success?
-      result
+      return result if result.failure?
+
+      reserve ? reserve_generation(alias_name) : Success(nil)
+    end
+
+    # Reserves a generation slot against alias_name, refusing at the alias's
+    # in-flight limit (registry max_streams, default 1). Runs inside the
+    # transition gate, so the capacity decision + reservation are atomic
+    # with the active/busy/swap decision. Admission is the 2026-11-28 fix
+    # for the silent-queue hang: a request that would overlap beyond the
+    # alias's limit gets a prompt Failure(:overloaded) → HTTP 429, never a
+    # wait behind the live stream. Swaps require an empty set (above), so
+    # every live reservation is against the active alias — the set size IS
+    # the per-alias count.
+    def reserve_generation(alias_name)
+      return Failure(:overloaded) if @generations.size >= max_streams_for(alias_name)
+
+      Success(begin_generation(alias_name))
+    end
+
+    def max_streams_for(alias_name)
+      entry = @registry.resolve(alias_name)
+      (entry && entry[:max_streams]) || DEFAULT_MAX_STREAMS
+    end
+
+    # Engine teardown kills the child; its in-flight generations die with
+    # it and their slots are released here. Late #end_generation calls for
+    # cleared tokens are no-ops.
+    def clear_generations
+      @generations.clear
+      Metrics::ACTIVE_GENERATIONS.set(0)
     end
 
     def restart_active_engine
       alias_name = @supervisor.active_alias
-      result     = map_supervisor_result(@supervisor.swap(to: alias_name))
+      clear_generations # the restarted child's in-flight generations are dead
+      result = map_supervisor_result(@supervisor.swap(to: alias_name))
       record_swap_metric("zombie_restart", result)
       Metrics::CHILD_ZOMBIE_RESTARTS.increment
       result

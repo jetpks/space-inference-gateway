@@ -25,10 +25,27 @@ module SpaceInferenceGateway
         entry = v.transform_keys(&:to_sym)
         PATH_KEYS.each { |k| entry[k] = File.expand_path(entry[k]) if entry[k] }
         validate_penalties!(entry)
+        validate_max_streams!(entry)
         TensorfoldFlags.validate!(entry) if entry[:engine].to_s == "tensorfold"
         entry
       end
     end
+
+    # max_streams (admission, 2026-11-28 shakedown): the per-alias cap on
+    # in-flight generations enforced by ModelController#reserve_generation.
+    # Default 1 — the historical one-stream contract, now a prompt 429
+    # instead of a hang. Same policy as penalties: a key that reads as a
+    # tuned knob but cannot act is refused at load, naming the offender.
+    def validate_max_streams!(entry)
+      declared = entry[:max_streams]
+      return if declared.nil?
+
+      return if declared.is_a?(Integer) && declared >= 1
+
+      raise ArgumentError,
+            "max_streams must be an Integer >= 1, got #{declared.inspect}"
+    end
+    private :validate_max_streams!
 
     # A penalty key the engine does not accept would be dropped in silence,
     # leaving config that reads as a tuned knob and does nothing - the same
