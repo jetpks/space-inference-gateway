@@ -138,9 +138,11 @@ RSpec.describe SpaceInferenceGateway::Metrics do
       supervisor = double("supervisor", active_alias: nil, running?: false, pid: nil)
       controller = SpaceInferenceGateway::ModelController.new(registry: registry, supervisor: supervisor)
 
-      controller.begin_generation
+      token = controller.begin_generation
       expect(described_class::ACTIVE_GENERATIONS.get).to eq(1)
-      controller.end_generation
+      controller.end_generation(token)
+      expect(described_class::ACTIVE_GENERATIONS.get).to eq(0)
+      controller.end_generation(token) # double release is a no-op, never negative
       expect(described_class::ACTIVE_GENERATIONS.get).to eq(0)
     end
   end

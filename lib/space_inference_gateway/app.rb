@@ -72,10 +72,11 @@ module SpaceInferenceGateway
       # Single idempotent teardown: the raw-stream session aborted and both
       # pipe ends closed (the session owns the upstream connection — closing
       # it is the downstream-abandon signal the engine relies on to cancel
-      # generation), duration observed, and the generation counter released —
-      # exactly once. The counter release runs under ensure (AC8): a raise
-      # anywhere above it (session close, metrics) must not leak
-      # @active_generations.
+      # generation), duration observed, and the generation slot released —
+      # exactly once. The release runs under ensure (AC8): a raise anywhere
+      # above it (session close, metrics) must not leak the slot; the
+      # controller's token bookkeeping makes a late or double release a
+      # no-op rather than a negative.
       def close
         return if @closed
 
@@ -166,9 +167,16 @@ module SpaceInferenceGateway
       # nothing is lost by validating/transforming ahead of ensure_active_if_known.
       body_str = rewrite_model_for_mlx(body_str, model_alias)
 
+      generation = nil
       unless @upstream_fn # legacy test seam injects upstream directly; skip the supervisor
         swap_r = @controller.ensure_active_if_known(model_alias)
         return swap_error_response(swap_r.failure) if swap_r.failure?
+
+        # The reservation token for this request's generation slot — released
+        # by open_stream's on_close (streaming) or with_active_generation's
+        # ensure (buffered). A late or double release is a no-op in the
+        # controller (token bookkeeping, 2026-11-28 shakedown).
+        generation = swap_r.value!
       end
 
       mode       = @controller.active_mode
@@ -179,11 +187,11 @@ module SpaceInferenceGateway
 
       if streaming && @upstream_fn.nil?
         record_request_accepted(streaming: streaming)
-        return open_stream(body_str, normalizer, t0: t0)
+        return open_stream(body_str, normalizer, t0: t0, generation: generation)
       end
 
       result = nil
-      with_active_generation do
+      with_active_generation(generation) do
         body_up, status, = call_upstream("/v1/chat/completions", body_str)
         note_generation_outcome(status)
         result = if status == 200
@@ -256,11 +264,11 @@ module SpaceInferenceGateway
       [200, { "content-type" => Fast::Prometheus::Formats::Text::CONTENT_TYPE }, [Metrics.render]]
     end
 
-    # begin_generation already ran as part of ensure_active_if_known's
-    # reservation (AC2) — the only caller of open_stream, always after that
-    # call succeeded. This method owns the matching end_generation: once
-    # (immediately below, on any non-success exit) or later, via StreamBody's
-    # on_close, if the stream opens successfully.
+    # The generation slot was reserved — token in hand — as part of
+    # ensure_active_if_known's decision (AC2); open_stream is its only caller,
+    # always after that call succeeded. This method owns the matching
+    # release: once (immediately below, on any non-success exit) or later,
+    # via StreamBody's on_close, if the stream opens successfully.
     #
     # I06: the streaming leg rides the fast-completions raw surface via
     # @raw_streamer. The seam blocks until the upstream status is decided and
@@ -271,13 +279,13 @@ module SpaceInferenceGateway
     # body for the relay) map onto the same responses the UpstreamClient
     # errors used to. The observer is created up front (its taps fire during
     # the open gate) and closed on failure so GENERATION_PHASE stays net-zero.
-    def open_stream(body_str, normalizer, t0:)
+    def open_stream(body_str, normalizer, t0:, generation:)
       succeeded = false
       observer  = GenerationObserver.new(t0: t0)
       begin
         session = @raw_streamer.open(body_str, normalizer: normalizer, observer: observer)
         @controller.note_generation_success
-        on_close = -> { @controller.end_generation }
+        on_close = -> { @controller.end_generation(generation) if generation }
         succeeded = true
         [200, SSE_HEADERS.dup, StreamBody.new(session, on_close, t0, observer)]
       rescue Fast::Completions::ApiError => e
@@ -294,7 +302,7 @@ module SpaceInferenceGateway
         upstream_error(502)
       ensure
         observer.close unless succeeded
-        @controller.end_generation unless succeeded
+        @controller.end_generation(generation) if generation && !succeeded
       end
     end
 
@@ -311,15 +319,15 @@ module SpaceInferenceGateway
     # it still owns the full begin/end pair via ModelController#with_generation.
     # The real supervisor-backed path already reserved the slot as part of
     # the swap decision (AC2), so only the release is needed here.
-    def with_active_generation(&)
-      if @upstream_fn
-        @controller.with_generation(&)
-      else
+    def with_active_generation(generation = nil, &)
+      if generation
         begin
           yield
         ensure
-          @controller.end_generation
+          @controller.end_generation(generation)
         end
+      else
+        @controller.with_generation(&)
       end
     end
 
@@ -391,6 +399,14 @@ module SpaceInferenceGateway
         body = JSON.generate({ error: { message: "Model swap refused: generation in flight",
                                         type:    "model_busy", } })
         [409, JSON_HEADERS.dup, [body]]
+      when :overloaded
+        # Admission refusal (per-alias max_streams): the request would overlap
+        # beyond the alias's in-flight limit. Prompt and retryable — never the
+        # silent queue-behind-the-stream hang this replaced.
+        body = JSON.generate({ error: { message: "Model at capacity: max concurrent streams in flight " \
+                                                 "for this alias (registry max_streams)",
+                                        type:    "rate_limit_error", } })
+        [429, JSON_HEADERS.dup, [body]]
       when :unknown_model
         body = JSON.generate({ error: { message: "Unknown model alias", type: "invalid_request_error" } })
         [422, JSON_HEADERS.dup, [body]]

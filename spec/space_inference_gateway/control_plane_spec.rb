@@ -344,7 +344,15 @@ RSpec.describe "Model Control Plane (I05 — Supervisor Backend)" do
   # ── AC1 (I09) — single-flight swap ───────────────────────────────────────────
 
   describe "AC1 (I09) — single-flight swap: concurrent same-alias requests coalesce" do
-    it "N concurrent requests for a not-yet-active alias produce exactly one transition and no 502s" do
+    # 2026-11-28 admission note: per-alias in-flight generations are capped by
+    # max_streams (default 1), so of N concurrent requests for a not-yet-active
+    # alias exactly one is admitted through the single transition; the rest are
+    # refused 429 (rate_limit_error) — the prompt, retryable refusal that
+    # replaced the silent queue-behind-the-stream behavior. The coalescing
+    # guarantee under test is unchanged: ONE transition, no swap-failure
+    # statuses (502/409/timeout), the admitted request served by the result.
+    it "N concurrent requests for a not-yet-active alias produce exactly one transition, " \
+       "one admitted request, and prompt 429s for the rest" do
       Async do |task|
         task.with_timeout(30) do
           SpaceInferenceGateway::Metrics.reset_all
@@ -364,8 +372,10 @@ RSpec.describe "Model Control Plane (I05 — Supervisor Backend)" do
             # active" would each run a serial stop->start, SIGTERMing the
             # engine serving the others' in-flight generations — surfacing as
             # 502 to all but the last. Fixed: exactly one transition (one
-            # CHILD_STARTS), every request served by its result, no 502s.
-            expect(statuses).to all(eq(200))
+            # CHILD_STARTS), the admitted request served by its result, and
+            # the refused ones get the admission 429 — never a 502/409.
+            expect(statuses.count(200)).to eq(1)
+            expect(statuses - [200, 429]).to be_empty
             expect(SpaceInferenceGateway::Metrics::CHILD_STARTS.get).to eq(1)
             expect(supervisor.active_alias).to eq("model-a")
           ensure

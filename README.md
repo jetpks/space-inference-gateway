@@ -39,6 +39,13 @@ solved-problem infrastructure documented in the how-to guides.
   plus explicit `GET /v1/models`, `POST /v1/load`, `POST /v1/unload`,
   `GET /v1/load-progress`; a friendly alias registry (`config/models.yml`);
   a zombie watchdog that restarts a wedged engine child.
+- **Per-stream session isolation + admission** — every streaming request owns
+  a private session (pipe, drain task, upstream client); downstream
+  abandonment cancels its upstream immediately (the engine's
+  cancel-generation signal) with no pool-drain waits anywhere in teardown.
+  An alias's in-flight generations are capped by its `max_streams` registry
+  key (default 1); beyond the cap the gateway refuses promptly with `429
+  rate_limit_error` — never a silent queue behind the live stream.
 - **Observability** — Prometheus `/metrics` (`sig_*` families: traffic,
   child health, generation phases, time-to-first-token, verbatim token usage)
   plus a Grafana dashboard under `deploy/observability/`.
