@@ -91,7 +91,7 @@ GEM
       protocol-http (~> 0.31)
       protocol-rack (~> 0.7)
       samovar (~> 2.3)
-    fast-completions (0.11.0)
+    fast-completions (0.12.0)
       async-http (~> 0.95)
     fast-prometheus (0.6.0)
       async (>= 2.38)
@@ -244,7 +244,7 @@ CHECKSUMS
   dry-schema (1.17.0) sha256=404b448f4266998795b88edcd9f5dc51af798d8b3831cc6f60da5a1af8d5faa1
   dry-types (1.9.2) sha256=c52d3d6bdb0269fc299c44a7d9d5fcd736a63b393e2459b38728d9736b7df164
   falcon (0.57.0) sha256=c9b060bc23a3b90a80376078aae037d8f48e0b2f12f5f30f360d4b29d7baf0f7
-  fast-completions (0.11.0) sha256=e818233c088ea4bee5639f35f4dabe14cae620d0f693033477be630c72c5e5fd
+  fast-completions (0.12.0) sha256=68bd994fef38f90a0d918be589d0d5191f23c3c05044cb0533f2f5314eb143dc
   fast-prometheus (0.6.0) sha256=f37a38fdba5488a424997d8db459f7f3b43f861d5b698addd96e7e12e58a754f
   fast-protowire (0.4.0) sha256=f2c0502afae20c0b90fe213c5371dbad224a52cf633b74c3e0a7edb7c8e9a39f
   fiber-annotation (0.2.0) sha256=7abfadf1d119f508867d4103bf231c0354d019cc39a5738945dec2edadaf6c03
