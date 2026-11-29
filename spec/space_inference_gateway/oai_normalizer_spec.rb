@@ -803,3 +803,106 @@ RSpec.describe SpaceInferenceGateway::OaiNormalizer do
     end
   end
 end
+
+# The engine's runtime metadata (`tensorfold` top-level Hash — the object a
+# TensorFold upstream writes on the finish chunk / whole reply; its headline
+# member is kept_tool_calls, the tool-call envelopes the engine kept as
+# assistant TEXT because they named an unoffered tool). The normalizer
+# forwards it VERBATIM; the conformance schemas declare the key (open Hash,
+# engine-owned shape); mlx-vlm replies never carry it and are unchanged.
+RSpec.describe "tensorfold runtime-metadata passthrough" do
+  subject(:normalizer) { SpaceInferenceGateway::OaiNormalizer.new(advertised_model: "test-model") }
+
+  # The wire shape TF writes (openai.zig extras → reply.runtime on the finish
+  # chunk; kept_tool_calls per openai_calls.zig when envelopes were kept).
+  let(:kept) do
+    { "kept_tool_calls" => { "unoffered" => 1, "malformed" => 0,
+                             "unoffered_names" => ["edges_placeholder"], } }
+  end
+
+  describe "non-stream #normalize" do
+    it "forwards the top-level tensorfold Hash verbatim when present" do
+      input = {
+        "id" => "chatcmpl-1", "object" => "chat.completion", "created" => 1, "model" => "up",
+        "choices" => [{ "index" => 0, "finish_reason" => "stop",
+                        "message" => { "role" => "assistant", "content" => "hi" }, }],
+        "usage" => { "prompt_tokens" => 1, "completion_tokens" => 1, "total_tokens" => 2 },
+        "tensorfold" => kept,
+      }
+      out = normalizer.normalize(input)
+      expect(out["tensorfold"]).to eq(kept)
+      # The relayed engine object is outside the gateway-authored members
+      # contract (schemas.rb NOTE): conformance validates the rest.
+      expect(SpaceInferenceGateway::Schemas::OAI_COMPLETION.call(out.except("tensorfold"))).to be_success
+    end
+
+    it "adds nothing when the upstream wrote none; a non-Hash value is dropped" do
+      base = {
+        "id" => "chatcmpl-1", "object" => "chat.completion", "created" => 1, "model" => "up",
+        "choices" => [{ "index" => 0, "finish_reason" => "stop",
+                        "message" => { "role" => "assistant", "content" => "hi" }, }],
+        "usage" => { "prompt_tokens" => 1, "completion_tokens" => 1, "total_tokens" => 2 },
+      }
+      expect(normalizer.normalize(base)).not_to have_key("tensorfold")
+
+      out = normalizer.normalize(base.merge("tensorfold" => "not-a-hash"))
+      expect(out).not_to have_key("tensorfold")
+    end
+  end
+
+  describe "stream #normalize_stream_chunks" do
+    it "rides the finish chunk when the payload carries it, verbatim, and validates OAI_CHUNK" do
+      sse = "data: #{JSON.generate({ "id" => "s", "object" => "chat.completion.chunk", "created" => 1, "model" => "up",
+                                      "choices" => [{ "index" => 0, "delta" => { "content" => "hi" }, "finish_reason" => nil }], })}\n\n"
+      sse << "data: #{JSON.generate({ "id" => "s", "object" => "chat.completion.chunk", "created" => 1, "model" => "up",
+                                      "choices" => [{ "index" => 0, "delta" => {}, "finish_reason" => "stop" }],
+                                      "tensorfold" => kept, })}\n\n"
+      sse << "data: #{JSON.generate({ "id" => "s", "choices" => [],
+                                      "usage" => { "prompt_tokens" => 3, "completion_tokens" => 1, "total_tokens" => 4 }, })}\n\n"
+      sse << "data: [DONE]\n\n"
+
+      chunks = normalizer.normalize_stream_chunks(sse)
+      finish_chunks = chunks.select { |c| c.dig("choices", 0, "finish_reason") == "stop" }
+      expect(finish_chunks.size).to eq(1)
+      expect(finish_chunks.first["tensorfold"]).to eq(kept)
+      expect(chunks.find { |c| c.key?("usage") }).not_to have_key("tensorfold")
+      chunks.each do |chunk|
+        expect(SpaceInferenceGateway::Schemas::OAI_CHUNK.call(chunk.except("tensorfold"))).to be_success
+      end
+    end
+
+    it "rides the terminal usage chunk when the upstream put both on one payload" do
+      sse = "data: #{JSON.generate({ "id" => "s", "object" => "chat.completion.chunk", "created" => 1, "model" => "up",
+                                      "choices" => [{ "index" => 0, "delta" => {}, "finish_reason" => "stop" }],
+                                      "usage" => { "prompt_tokens" => 3, "completion_tokens" => 1, "total_tokens" => 4 },
+                                      "tensorfold" => kept, })}\n\n"
+      sse << "data: [DONE]\n\n"
+
+      chunks = normalizer.normalize_stream_chunks(sse)
+      usage_chunks = chunks.select { |c| c.key?("usage") }
+      expect(usage_chunks.size).to eq(1)
+      expect(usage_chunks.first["tensorfold"]).to eq(kept)
+    end
+
+    it "a metadata-only payload (no choices, no usage) forwards on a bare choices:[] chunk" do
+      sse = "data: #{JSON.generate({ "id" => "s", "object" => "chat.completion.chunk", "created" => 1, "model" => "up",
+                                      "choices" => [], "tensorfold" => kept, })}\n\n"
+      sse << "data: [DONE]\n\n"
+
+      chunks = normalizer.normalize_stream_chunks(sse)
+      expect(chunks.size).to eq(1)
+      expect(chunks.first["choices"]).to eq([])
+      expect(chunks.first["tensorfold"]).to eq(kept)
+      expect(SpaceInferenceGateway::Schemas::OAI_CHUNK.call(chunks.first.except("tensorfold"))).to be_success
+    end
+
+    it "a stream with no tensorfold key is unchanged" do
+      sse = "data: #{JSON.generate({ "id" => "s", "object" => "chat.completion.chunk", "created" => 1, "model" => "up",
+                                      "choices" => [{ "index" => 0, "delta" => { "content" => "hi" }, "finish_reason" => nil }], })}\n\n"
+      sse << "data: [DONE]\n\n"
+      normalizer.normalize_stream_chunks(sse).each do |chunk|
+        expect(chunk).not_to have_key("tensorfold")
+      end
+    end
+  end
+end

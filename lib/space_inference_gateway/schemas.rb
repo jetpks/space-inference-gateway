@@ -44,6 +44,17 @@ module SpaceInferenceGateway
       end
       required(:usage).value(USAGE)
       optional(:system_fingerprint).maybe(:string)
+      # NOTE: the top-level `tensorfold` Hash (a TensorFold upstream's
+      # runtime metadata — kept_tool_calls diagnostics, cache stats) is
+      # forwarded VERBATIM by the normalizer but deliberately NOT
+      # declared here: with validate_keys = true dry-schema (1.17)
+      # rejects every nested key of any declared Hash member, and the
+      # object's shape is ENGINE-OWNED (token_sha256, cache rows,
+      # kept_tool_calls, ...) — closing it here would fail every real
+      # reply that grows a member. The conformance schemas are the
+      # GATEWAY-authored members contract; the engine's own observable
+      # rides outside it. The passthrough specs assert the key's
+      # presence and validate the rest of the chunk against this schema.
     end
 
     # OpenAI streaming chat.completion.chunk
@@ -77,6 +88,9 @@ module SpaceInferenceGateway
       # Terminal usage (stream_options.include_usage): upstream sends it on a
       # final choices:[] chunk; the normalizer forwards it sanitized (USAGE).
       optional(:usage).value(USAGE)
+      # NOTE: a `tensorfold` key (the engine's runtime metadata riding
+      # the finish chunk) forwards verbatim and is deliberately not
+      # declared — see OAI_COMPLETION.
     end
 
     DIFFUSION_BANNED_KEYS = %w[type block step total text].freeze
