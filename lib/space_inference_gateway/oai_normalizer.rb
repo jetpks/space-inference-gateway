@@ -18,6 +18,7 @@ module SpaceInferenceGateway
 
     # Normalize a non-stream OpenAI chat.completion hash.
     # Returns a conformant hash with <think> lifted to reasoning_content.
+    # A top-level `tensorfold` Hash (engine runtime metadata: kept_tool_calls) forwards VERBATIM when present.
     def normalize(input)
       choices = (input["choices"] || []).map { |c| normalize_choice(c) }
 
@@ -28,7 +29,7 @@ module SpaceInferenceGateway
         "model" => @advertised_model,
         "choices" => choices,
         "usage" => sanitize_usage(input["usage"]),
-      }
+      }.tap { |out| out["tensorfold"] = input["tensorfold"] if input["tensorfold"].is_a?(Hash) }
     end
 
     # Feed raw SSE text from the upstream; returns array of normalized chunk hashes.
@@ -203,9 +204,15 @@ module SpaceInferenceGateway
       # Forward the terminal usage payload (stream_options.include_usage):
       # the choices:[] usage chunk previously vanished client-side (observed
       # for metrics only, never emitted). Absent upstream → nothing emitted.
-      return chunks unless usage.is_a?(Hash)
-
-      chunks << base.merge("choices" => [], "usage" => sanitize_usage(usage))
+      chunks << base.merge("choices" => [], "usage" => sanitize_usage(usage)) if usage.is_a?(Hash)
+      # The engine's runtime metadata (`tensorfold` Hash) rides the payload's last emitted
+      # chunk VERBATIM; a metadata-only payload forwards on a bare choices:[] chunk.
+      if (meta = data["tensorfold"]).is_a?(Hash)
+        last = chunks.last || base.merge("choices" => [])
+        last["tensorfold"] = meta
+        chunks << last if chunks.empty?
+      end
+      chunks
     end
 
     def emit_choice(choice, base, ids, parser, observer = nil)

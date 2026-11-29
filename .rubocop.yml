@@ -57,7 +57,9 @@ Metrics/MethodLength:
 # 205: OaiNormalizer carries both wire standards' reasoning keys plus the
 # forwarded usage-details object (I11 S6) — grown by features, not drift.
 Metrics/ClassLength:
-  Max: 205
+  # 205 → 208: the OaiNormalizer's tensorfold runtime-metadata passthrough
+  # (finish-chunk relay + the non-stream tap), 2026-11-28.
+  Max: 208
 
 Metrics/AbcSize:
   Max: 40
