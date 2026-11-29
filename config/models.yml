@@ -611,9 +611,10 @@ models:
     # 118 GiB OS wired limit (untouched, per the standing rule). NOTE THE
     # UNITS GOTCHA: FLASHNEXT_LOAD_LIMIT_GB is DECIMAL gigabytes (1e9),
     # while TF's reports are GiB — 100 means 93.13 GiB, which is why 262k
-    # first refused; 110 = 102.4 GiB admits it. No --ssd-experts needed
-    # (and unwanted: decode measured 0.31-0.39x when it spills; both ssd
-    # features are pread-only, no inference writes, no SSD wear).
+    # first refused; 110 = 102.4 GiB admits it. --ssd-experts stayed off
+    # then (decode measured 0.31-0.39x when it spills; both ssd features
+    # are pread-only, no inference writes, no SSD wear) — retried with a
+    # sized pool 2026-11-29, see the block below.
     # 2026-11-21 evening: env 110→120 (111.8 GiB budget — the explicit cache GiB is charged at admission, so 115/107.1 refused with plan 108.45) + --prompt-cache-gib
     # 12 — at ~150k-token depth one cache state costs ~5.3 GiB and the
     # auto-sized 7.1 GiB cache held only ONE (measured: three 0%-resume
@@ -630,7 +631,29 @@ models:
     # already included in the receipt), and FLASHNEXT_LOAD_LIMIT_GB=110
     # (decimal GB = 102.4 GiB) raises TF's conservative 70%-of-RAM
     # admission policy — the wired limit stays the real, untouched bound.
-    extra_args: ["--ple-on-ssd", "--prompt-cache-gib", "12"]
+    #
+    # 2026-11-29: --ssd-experts 32 + --prompt-cache-gib 40 — RETRY of the
+    # spilling config, deliberately. Log analysis (see the space note
+    # tensorfold-kvcache-context-threshold-20261129): the 12 GiB cache holds
+    # only TWO full-depth ~195k states (~30 KiB/token measured), and the
+    # keep-4/5 multi-session working set thrashes it (3.1M evictions logged;
+    # cold resumes = 232-484 s re-prefills at ~450-500 tok/s — the workflow
+    # breaker). The switch_mlp routed experts measure ~72 GiB of the 105.4
+    # GiB checkpoint (48x512 experts, ~2.9 MiB each, 9 stored parts);
+    # --ssd-experts 32 keeps a 32 GiB RAM hot-pool (~46% of the expert space,
+    # floor is one layer union ~1.4 GiB) and preads cold experts F_NOCACHE
+    # on routing misses — pread-only, no writes, no wear (reads are free
+    # per the standing policy). Frees ~40 GiB: resident plan 93.5 -> ~53.5,
+    # so --prompt-cache-gib 40 (~7 full-depth states) admits inside the
+    # 111.8 budget, footprint back to ~95 GiB < the 118 wired bound. The
+    # 2026-11-21 "0.31-0.39x when it spills" rejection stands as the FAIL
+    # condition: that probe's pool size is unrecorded, so this time the
+    # trial runs with --fsr-route-trace (text-only route records, TRUNC per
+    # start) to measure the real miss rate and resize the pool from data.
+    # If decode tanks: raise --ssd-experts (48) and cut the cache, or revert
+    # this whole block (git).
+    extra_args: ["--ple-on-ssd", "--ssd-experts", "32", "--prompt-cache-gib", "40",
+                 "--fsr-route-trace", "/Users/eric/.tensorfold/route-trace/tf-qwen3.8-flash-next-4bit.jsonl"]
     env:
       FLASHNEXT_LOAD_LIMIT_GB: "120"
     readiness_timeout: 900
