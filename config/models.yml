@@ -598,8 +598,24 @@ models:
   # matters); the 6-bit variant drifts tokens on M1-M4 — this is the 4-bit
   # and unaffected.
   tf-qwen3.8-flash-next-4bit:
+    # 2026-11-29 TFQ3 switch (probe-measured, rollout record in the
+    # space note tensorfold-kvcache-context-threshold-20261129):
+    # TFQ-Balanced loads its ~68 GiB MoE experts ZERO-COPY file-backed
+    # (.tffpw sidecars; TF>=1.3.5 resolves HF's shared CAS blob store —
+    # 1.3.2 could not), so 'in use once loaded' drops 93.5 -> 25.8 GiB.
+    # Quality: combined PPL 5.996 vs 6.644 for the 4-bit (publisher
+    # receipt, 2,004 tok / 7 domains). Cache sizing: the file-backed
+    # expert pages compete with the prompt cache for non-wired RAM and
+    # this model routes UNIFORMLY (all experts touched), so a greedy
+    # cache would push expert pages to SSD re-reads on the decode path;
+    # 24 GiB = 4 full-depth 195k states (2x the 4-bit recipe) while
+    # leaving ~65 GiB for expert pages. Probe: 74.4 GiB wired with auto
+    # 30.9 cache under the DEFAULT 89.6 limit; first TFQ3 load ~60 s.
+    # --ssd-experts is refused with TFQ3 (and dead for this model —
+    # uniform routing, see the 2026-11-29 trial above). Alias key, port
+    # and served name unchanged — load-bearing for clients.
     engine: tensorfold
-    model: TensorFold/Qwen3.8-Flash-Next-MLX-4bit-MTP
+    model: TensorFold/Qwen3.8-Flash-Next-TFQ-Balanced
     port: 8080
     venv: /opt/homebrew/bin/tensorfold
     enable_thinking: true
@@ -647,7 +663,7 @@ models:
     # Cache-capacity fix now runs through the TFQ3 checkpoint (79 GiB,
     # better PPL than this 4-bit; see note) or prompt-cache-disk after a
     # release past 1.3.7 (staging permit fix unreleased).
-    extra_args: ["--ple-on-ssd", "--prompt-cache-gib", "12"]
+    extra_args: ["--ple-on-ssd", "--prompt-cache-gib", "24"]
     env:
       FLASHNEXT_LOAD_LIMIT_GB: "120"
     readiness_timeout: 900
