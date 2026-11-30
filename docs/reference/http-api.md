@@ -124,13 +124,37 @@ progress; byte counts are placeholders):
 - **Swap decisions are single-flight and never cancel work**: the active/busy
   check, the swap, and the generation reservation happen atomically behind
   one gate, so concurrent requests for the same alias coalesce onto a single
-  transition, and a swap requested while any generation is in flight is
-  refused with 409. The in-flight count is held for the *entire* stream
-  lifetime — from stream open to the client closing the response body.
+  transition, and a swap requested while any generation is in flight (or
+  any waiter is queued) is refused with 409. The in-flight count is held
+  for the *entire* stream lifetime — from stream open to the client closing
+  the response body.
+- **The guarded wait queue** (`wait_depth`, `wait_timeout_s`): an alias may
+  declare `wait_depth` (Integer ≥ 0, default 0) and `wait_timeout_s`
+  (Integer > 0, default 900 s) in its registry entry. A streaming request
+  that would overflow the alias's `max_streams` is HELD rather than refused
+  while the alias's FIFO queue is below `wait_depth`: the request gets its
+  `200` + SSE headers immediately, receives `: keepalive` comment lines at
+  the ≤ 8 s cadence while it waits, and when a running generation ends the
+  head waiter is admitted (inside the same single-flight gate) and its
+  stream continues exactly as if it had been served immediately — same
+  bytes, same `data: [DONE]` ending. The default `wait_depth: 0` means no
+  behavior change: capacity overflow is the prompt refusal below.
+- **Every hold ends honestly**: a client that closes while waiting is
+  abandoned (the queue shrinks, nothing is admitted); an engine teardown
+  (unload, stop, zombie restart) drains every queue; a hold older than the
+  alias's `wait_timeout_s` expires. In all three cases the already-200'd
+  SSE stream simply ENDS — the same silent-EOF shape as a mid-stream
+  failure, never a new error kind — and the outcome is counted in
+  `sig_wait_admissions_total` (`outcome` ∈ `admitted`/`abandoned`/
+  `drained`/`expired`) and `sig_wait_hold_seconds`.
+- **Non-streaming requests never wait**: a buffered request has no
+  keepalive channel, so beyond the cap (and any queue) it is refused
+  immediately, exactly as before — waiting is SSE-only.
 - **SSE keepalive**: after 8 s of upstream silence the gateway emits a
   `: keepalive` comment line (SSE-legal; ignored by the OpenAI SDK decoders).
   optiq can spend minutes in prompt prefill emitting zero
-  bytes; without this, client idle timers would abort the stream.
+  bytes; without this, client idle timers would abort the stream. The same
+  comment carries a held request through its wait.
 - **Upstream timeouts**: a streaming open that receives no response headers
   within `UPSTREAM_HEADERS_TIMEOUT` (300 s) fails 504; a buffered call that
   times out with no response likewise. Both feed the
@@ -145,8 +169,9 @@ progress; byte counts are placeholders):
 |---|---|---|
 | 200 | success | per-endpoint shape above |
 | 404 | unknown path | `{"error":{"message":"Not found","type":"invalid_request_error"}}` |
-| 409 | swap refused, generation in flight | `type: "model_busy"` |
+| 409 | swap refused, generation in flight or waiters queued | `type: "model_busy"` |
 | 422 | unknown alias on explicit load | `type: "invalid_request_error"` |
+| 429 | at capacity: `max_streams` reached and the wait queue full (or the alias opted out with `wait_depth` 0, or a non-stream request) | `type: "rate_limit_error"`, `code: "at_capacity"` |
 | 502 | engine connection/spawn failure | `type: "upstream_error"` |
 | 504 | readiness or headers timeout | `type: "upstream_error"` |
 | 500 | gateway bug | `type: "internal_error"` |

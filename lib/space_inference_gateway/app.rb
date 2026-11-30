@@ -95,6 +95,75 @@ module SpaceInferenceGateway
     end
     private_constant :StreamBody
 
+    # Mutable state shared between the hold task and WaitBody (I11): the
+    # hold task fills it as the upstream opens; WaitBody#close reads it for
+    # the state-aware teardown. Every operation on it is idempotent
+    # (Session#close, GenerationObserver#close, the controller's token
+    # release), so the two teardown paths can race without double effects.
+    HoldState = Struct.new(:task, :session, :observer, keyword_init: true)
+    private_constant :HoldState
+
+    # Rack body for a HELD streaming request (I11, wire item 2). Returned
+    # with the [200, SSE_HEADERS, …] triple IMMEDIATELY — headers during the
+    # hold are how client TTFB clocks are satisfied — while the hold task
+    # waits for admission. #each runs the IDENTICAL pump as StreamBody (the
+    # same IO.select + KEEPALIVE_INTERVAL + KEEPALIVE_COMMENT discipline,
+    # same Enumerator-fiber law): during the hold the client-facing pipe is
+    # silent, so the pump itself emits the `: keepalive` comments; once the
+    # hold task is granted it relays the upstream session's bytes into the
+    # pipe and the pump forwards them unchanged. EOF — upstream finished, or
+    # the hold abandoned/drained/expired — ends the stream: the already-200'd
+    # body can only end, never change error kind (wire item A3).
+    WaitBody = Struct.new(:read_io, :holder, :waiter, :controller) do
+      def each
+        # Read from the pipe with a keepalive timeout. IO.select is
+        # fiber-scheduler-aware and does not block the reactor.
+        loop do
+          if read_io.wait_readable(App::KEEPALIVE_INTERVAL).nil?
+            yield App::KEEPALIVE_COMMENT
+            Metrics::KEEPALIVE_COMMENTS.increment
+          else
+            data = read_io.read_nonblock(65_536, exception: false)
+            break if data.nil? # EOF — upstream finished (or the hold ended)
+            next if data == :wait_readable # spurious wakeup
+
+            yield data unless data.empty?
+          end
+        end
+      rescue StandardError
+        nil
+      ensure
+        read_io.close unless read_io.closed?
+      end
+
+      # Idempotent and state-aware (C8): waiting → abandon (queue shrinks,
+      # no token was ever minted); granted → close the session (the engine's
+      # cancel-generation signal once opened) and release the minted token —
+      # exactly once, because every release funnels through the controller's
+      # idempotent end_generation. Stopping the hold task in BOTH cases lets
+      # its ensure ladder finish any teardown this method didn't get to
+      # first (a grant racing a close, an open still in flight); the two
+      # paths meet in idempotent no-ops. read_io always closes.
+      def close
+        return if @closed
+
+        @closed = true
+        begin
+          if waiter.state == :waiting
+            controller.abandon_waiter(waiter)
+          else
+            holder.session&.close
+            holder.observer&.close
+            controller.end_generation(waiter.token) if waiter.token
+          end
+          holder.task&.stop
+        ensure
+          read_io.close unless read_io.closed?
+        end
+      end
+    end
+    private_constant :WaitBody
+
     # upstream_fn:     optional (path, body) => [body, status, headers] — legacy test seam.
     # upstream_client: optional UpstreamClient — injected test seam; wins over default
     #                  (control plane + buffered path).
@@ -167,17 +236,14 @@ module SpaceInferenceGateway
       # nothing is lost by validating/transforming ahead of ensure_active_if_known.
       body_str = rewrite_model_for_mlx(body_str, model_alias)
 
-      generation = nil
-      unless @upstream_fn # legacy test seam injects upstream directly; skip the supervisor
-        swap_r = @controller.ensure_active_if_known(model_alias)
-        return swap_error_response(swap_r.failure) if swap_r.failure?
-
-        # The reservation token for this request's generation slot — released
-        # by open_stream's on_close (streaming) or with_active_generation's
-        # ensure (buffered). A late or double release is a no-op in the
-        # controller (token bookkeeping, 2026-11-28 shakedown).
-        generation = swap_r.value!
-      end
+      # The reservation token (or waiter handle) for this request's
+      # generation slot — released by open_stream's on_close (streaming),
+      # the hold task's ensure (held), or with_active_generation's ensure
+      # (buffered). A late or double release is a no-op in the controller
+      # (token bookkeeping, 2026-11-28 shakedown). Returns the failure Rack
+      # triple when admission refuses, else [nil, generation, waiter].
+      failure, generation, waiter = admit_generation(streaming, model_alias)
+      return failure if failure
 
       mode       = @controller.active_mode
       normalizer = OaiNormalizer.new(
@@ -187,6 +253,8 @@ module SpaceInferenceGateway
 
       if streaming && @upstream_fn.nil?
         record_request_accepted(streaming: streaming)
+        return open_held_stream(body_str, normalizer, t0: t0, waiter: waiter) if waiter
+
         return open_stream(body_str, normalizer, t0: t0, generation: generation)
       end
 
@@ -270,6 +338,31 @@ module SpaceInferenceGateway
     # release: once (immediately below, on any non-success exit) or later,
     # via StreamBody's on_close, if the stream opens successfully.
     #
+    # Reserves the generation slot (or enqueues a waiter) for a generation
+    # request. The legacy upstream_fn test seam bypasses the controller
+    # entirely (see #handle_oai) and reserves nothing. Streaming uses the
+    # I11 wait-queue admission (reserve_or_wait: immediate token, held
+    # waiter, or the prompt :overloaded refusal); non-streaming keeps the
+    # pre-queue semantics exactly — waiting is SSE-only, so a buffered
+    # overflow is still refused promptly. Returns the failure Rack triple,
+    # else [nil, generation, waiter].
+    def admit_generation(streaming, model_alias)
+      return [nil, nil, nil] if @upstream_fn
+
+      if streaming
+        reservation = @controller.reserve_or_wait(model_alias)
+        return [swap_error_response(reservation.failure), nil, nil] if reservation.failure?
+
+        granted = reservation.value!
+        granted.is_a?(ModelController::Waiter) ? [nil, nil, granted] : [nil, granted, nil]
+      else
+        swap_r = @controller.ensure_active_if_known(model_alias)
+        return [swap_error_response(swap_r.failure), nil, nil] if swap_r.failure?
+
+        [nil, swap_r.value!, nil]
+      end
+    end
+
     # I06: the streaming leg rides the fast-completions raw surface via
     # @raw_streamer. The seam blocks until the upstream status is decided and
     # the first normalized chunk is in the pipe (so the 200-vs-error relay
@@ -303,6 +396,139 @@ module SpaceInferenceGateway
       ensure
         observer.close unless succeeded
         @controller.end_generation(generation) if generation && !succeeded
+      end
+    end
+
+    # The held-stream path (I11): the request was enqueued by
+    # reserve_or_wait. The triple returns IMMEDIATELY (wire item 2) with a
+    # client-facing pipe; the hold task — spawned in THIS request fiber via
+    # Async::Task.current.async, the raw streamer's own drain-task law —
+    # waits outside the gate for the grant, then opens the upstream and
+    # relays. WaitBody's pump over the pipe emits the keepalives during the
+    # hold and the stream alike.
+    def open_held_stream(body_str, normalizer, t0:, waiter:)
+      read_io, write_io = IO.pipe
+      holder  = HoldState.new
+      request = HoldRequest.new(body_str, normalizer, t0, write_io)
+      holder.task = hold_task(waiter, holder, request)
+      [200, SSE_HEADERS.dup, WaitBody.new(read_io, holder, waiter, @controller)]
+    end
+
+    # Per-hold request context (body, normalizer, accept timestamp and the
+    # client-facing pipe's write end) — one small struct so the hold-task
+    # helpers stay under their parameter budgets.
+    HoldRequest = Struct.new(:body_str, :normalizer, :t0, :write_io)
+    private_constant :HoldRequest
+
+    # The hold task (D1). Waits on the waiter's Async::Condition OUTSIDE the
+    # transition gate (only state transitions take the gate; a waiting hold
+    # task never blocks the reactor or the gate), bounded by the alias's
+    # wait_timeout_s valve. On grant it opens the upstream exactly as
+    # open_stream does — observer, note_generation_success on any response,
+    # the failure ladder releasing the token under ensure — then relays the
+    # session's bytes into the client-facing pipe. On abandon/drain/expiry
+    # it closes the pipe: the already-200'd stream ends as a silent EOF
+    # (wire item A3). The ensure ladder owns the whole teardown, so
+    # WaitBody#close only has to stop this task — every token release still
+    # funnels through the controller's idempotent end_generation.
+    def hold_task(waiter, holder, request)
+      Async::Task.current.async do |task|
+        await_grant(task, waiter)
+        open_and_relay(waiter, holder, request) if waiter.state == :granted
+      ensure
+        teardown_hold(waiter, holder, request)
+      end
+    end
+
+    # Waits for the grant — outside the gate — bounded by the wait_timeout_s
+    # valve. An expiry removes the waiter inside the gate and leaves its
+    # state :expired for the caller. Async::Cancel (a client abandon racing
+    # the wait) is an Exception, never swallowed here — the hold task's
+    # ensure owns the response.
+    def await_grant(task, waiter)
+      task.with_timeout(waiter.timeout_s) { waiter.condition.wait }
+    rescue Async::TimeoutError
+      @controller.expire_waiter(waiter)
+    end
+
+    # The granted arm: open the upstream exactly as open_stream does, then
+    # relay the session's bytes into the client-facing pipe until EOF. The
+    # rescue ladder mirrors open_stream's own (D4), including its ensure:
+    # token released under ensure on any non-success exit, observer closed
+    # unless the open succeeded — the 200 is already spent (A3).
+    def open_and_relay(waiter, holder, request)
+      observer  = GenerationObserver.new(t0: request.t0)
+      succeeded = false
+      begin
+        session = @raw_streamer.open(
+          request.body_str, normalizer: request.normalizer, observer: observer,
+        )
+        @controller.note_generation_success
+        holder.session  = session
+        holder.observer = observer
+        succeeded = true
+        relay_upstream_to_client(session.read_io, request.write_io)
+      rescue Fast::Completions::ApiError => e
+        # A non-2xx response still proves the engine child is alive (the
+        # zombie-watchdog streak resets on it), exactly as open_stream
+        # treats it — but the 200 is already spent (A3): no relay body can
+        # be sent, so the only observable is the metric the relay itself
+        # would have counted.
+        @controller.note_generation_success
+        Metrics::UPSTREAM_ERRORS.increment(labels: { status: e.status.to_s })
+      rescue Fast::Completions::TimeoutError
+        @controller.note_generation_failure
+        Metrics::UPSTREAM_ERRORS.increment(labels: { status: "504" })
+      rescue StandardError
+        # Proxy-originated (open) failure — bypasses the relay exactly as
+        # App#upstream_error does on the immediate path; the held stream
+        # ends silently.
+        nil
+      ensure
+        observer.close unless succeeded
+        @controller.end_generation(waiter.token) if waiter.token && !succeeded
+      end
+    end
+
+    # The hold task's teardown — its ensure, so it runs on EVERY exit:
+    # natural EOF, a failure ladder, or the task being stopped by
+    # WaitBody#close (client abandon). Granted: close the session (the
+    # engine's cancel-generation signal), close the observer, observe the
+    # full request duration (hold + stream — the unit of accounting), and
+    # release the token exactly once. Waiting: abandon inside the gate.
+    def teardown_hold(waiter, holder, request)
+      if waiter.state == :granted
+        holder.session&.close
+        holder.observer&.close
+        if holder.session
+          Metrics::REQUEST_DURATION.observe(
+            Process.clock_gettime(Process::CLOCK_MONOTONIC) - request.t0,
+            labels: { stream: "true" },
+          )
+        end
+        @controller.end_generation(waiter.token) if waiter.token
+      elsif waiter.state == :waiting
+        @controller.abandon_waiter(waiter)
+      end
+      request.write_io.close unless request.write_io.closed?
+    end
+
+    # The hold task's relay: forwards the raw-stream session's normalized
+    # downstream SSE bytes into the client-facing pipe, verbatim, until EOF
+    # (upstream finished, or a mid-stream failure surfaced as pipe EOF — the
+    # drain task's own contract). No keepalive injection here: the
+    # client-facing WaitBody pump owns the keepalive cadence for the whole
+    # held lifetime (hold + stream), exactly as StreamBody's pump owns it
+    # for an immediate stream.
+    def relay_upstream_to_client(read_io, write_io)
+      loop do
+        next if read_io.wait_readable.nil? # EOF surfaces as readable → nil read
+
+        data = read_io.read_nonblock(65_536, exception: false)
+        break if data.nil? # EOF — upstream finished
+        next if data == :wait_readable # spurious wakeup
+
+        write_io.write(data) unless data.empty?
       end
     end
 
@@ -401,11 +627,16 @@ module SpaceInferenceGateway
         [409, JSON_HEADERS.dup, [body]]
       when :overloaded
         # Admission refusal (per-alias max_streams): the request would overlap
-        # beyond the alias's in-flight limit. Prompt and retryable — never the
-        # silent queue-behind-the-stream hang this replaced.
+        # beyond the alias's in-flight limit AND its wait queue is full (or
+        # the alias opted out of waiting — wait_depth 0). Prompt and
+        # retryable — never the silent queue-behind-the-stream hang this
+        # replaced. The `at_capacity` code is the frozen wire contract
+        # (I11): kquest's retry governor classifies it as waiting, not
+        # failure.
         body = JSON.generate({ error: { message: "Model at capacity: max concurrent streams in flight " \
                                                  "for this alias (registry max_streams)",
-                                        type:    "rate_limit_error", } })
+                                        type:    "rate_limit_error",
+                                        code:    "at_capacity", } })
         [429, JSON_HEADERS.dup, [body]]
       when :unknown_model
         body = JSON.generate({ error: { message: "Unknown model alias", type: "invalid_request_error" } })

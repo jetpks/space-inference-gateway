@@ -46,6 +46,17 @@ Two design principles shape what you'll see:
 | `sig_upstream_errors_total` | counter | `status` | engine errors relayed to clients; includes the silent mid-stream 504s an already-200 SSE response can't carry |
 | `sig_keepalive_comments_total` | counter | — | `: keepalive` SSE comments emitted during upstream silence |
 
+## Wait queue
+
+Holds are bounded (`wait_depth`), keepalive-visible, and drained at every
+tear-down — see [the wait-queue semantics](http-api.md#concurrency-and-streaming-semantics).
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `sig_wait_queue_depth` | gauge | — | streaming requests currently held in per-alias wait queues |
+| `sig_wait_admissions_total` | counter | `outcome` | how each hold ended: `admitted` (granted a slot), `abandoned` (client closed while waiting), `drained` (engine teardown emptied the queue), `expired` (hold exceeded the alias's `wait_timeout_s`) |
+| `sig_wait_hold_seconds` | histogram | — | seconds each request spent held, observed at every wait outcome |
+
 ## Scraping and dashboard
 
 Prometheus scrapes **through the TLS edge** — that's why `/metrics` shares

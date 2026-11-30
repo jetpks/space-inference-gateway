@@ -44,8 +44,14 @@ solved-problem infrastructure documented in the how-to guides.
   abandonment cancels its upstream immediately (the engine's
   cancel-generation signal) with no pool-drain waits anywhere in teardown.
   An alias's in-flight generations are capped by its `max_streams` registry
-  key (default 1); beyond the cap the gateway refuses promptly with `429
-  rate_limit_error` — never a silent queue behind the live stream.
+  key (default 1). Beyond the cap, an alias that declares `wait_depth`
+  (default 0) holds up to that many streaming requests in a bounded,
+  keepalive-visible wait queue — the held request gets its `200` + SSE
+  headers immediately, `: keepalive` comments while it waits, and is
+  abandoned safely on client close, drained at every engine teardown, and
+  bounded by `wait_timeout_s` (default 900 s). Beyond the bound the gateway
+  still refuses promptly with `429 rate_limit_error`
+  (`code: "at_capacity"`) — never a silent queue behind the live stream.
 - **Observability** — Prometheus `/metrics` (`sig_*` families: traffic,
   child health, generation phases, time-to-first-token, verbatim token usage)
   plus a Grafana dashboard under `deploy/observability/`.

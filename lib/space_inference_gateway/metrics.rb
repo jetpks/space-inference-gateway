@@ -56,6 +56,24 @@ module SpaceInferenceGateway
       docstring: "Number of active streaming generations in flight",
     )
 
+    WAIT_QUEUE_DEPTH = REGISTRY.gauge(
+      :sig_wait_queue_depth,
+      docstring: "Streaming requests currently held in per-alias wait queues",
+    )
+
+    WAIT_ADMISSIONS = REGISTRY.counter(
+      :sig_wait_admissions_total,
+      docstring: "Wait-queue outcomes by how each hold ended",
+      labels: %i[outcome],
+    )
+
+    WAIT_HOLD_SECONDS = REGISTRY.histogram(
+      :sig_wait_hold_seconds,
+      docstring: "Seconds each request spent held before admission or a " \
+                 "terminal outcome (abandoned/drained/expired)",
+      buckets: [0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 900],
+    )
+
     ACTIVE_MODEL_INFO = REGISTRY.gauge(
       :sig_active_model_info,
       docstring: "Active model info (alias and engine); value is always 1 when loaded",

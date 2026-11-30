@@ -622,6 +622,22 @@ models:
     supports_reasoning: true
     max_tokens: 32768
     max_num_seqs: 1
+    # Gateway-side admission multiplexing (I11). The engine still serves ONE
+    # generation at a time (max_num_seqs stays 1 — multiplexing is by whole
+    # turns, never round-sharing), so a concurrent quest's request is now
+    # HELD at the gateway instead of refused: wait_depth bounds how many
+    # streaming requests may wait their turn (FIFO, per alias) before the
+    # prompt 429 rate_limit_error/at_capacity refusal takes over. Sized from
+    # the cache, not from the engine: the 24 GiB prompt cache holds ≈ 4
+    # full-depth states at ~5.3 GiB (probe-measured 2026-11-21, see the
+    # sizing note above), so 1 decoding + 2 held ≈ 3 resident states fit
+    # inside the cache budget and each resumed quest re-prefills its prefix
+    # at ~zero cost. Beyond the bound the honest refusal is kept.
+    # wait_timeout_s is left at the 900 s default. The max_streams opt-in
+    # discipline applies unchanged: raise it ONLY with a serving stack that
+    # benefits — the children, not the gateway, remain the real concurrency
+    # limit.
+    wait_depth: 2
     # Full trained window, 262k (admission-probed 2026-11-21): with
     # --ple-on-ssd the plan is 96.45 GiB, actual wired 93.1 GiB — inside the
     # 118 GiB OS wired limit (untouched, per the standing rule). NOTE THE
