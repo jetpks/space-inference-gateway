@@ -165,8 +165,24 @@ onto one transition and no request can slip through the gap between "not
 busy" and "generation counted" (a TOCTOU diagnosed live on the studio).
 Known aliases lazy-swap on request; unknown model names are served by the
 running/default model (real clients send their own model names — refusing
-them would break every client); swaps are refused with 409 while generations
-are in flight, never cancelling work.
+them would break every client); swaps are refused with 409 while
+generations are in flight — or while waiters are queued, since a swap would
+strand them against a different child — never cancelling work.
+
+Admission under the `max_streams` cap is guarded, not silent. Since I11 an
+alias that declares `wait_depth` (default 0 — byte-identical to the
+pre-queue behavior) holds up to that many streaming requests in a FIFO
+wait queue instead of refusing them. The queue only ORDERS; the gate still
+GRANTS: a released generation slot mints the head waiter's token inside
+the gate, so a slot freed between a refusal and an enqueue can never be
+handed to a new arrival ahead of the queued order. A held request gets its
+`200` + SSE headers immediately and `: keepalive` comments while it waits
+(a keepalive-visible hold, never a silent one); a client close abandons
+the waiter; every engine teardown drains the queue; and `wait_timeout_s`
+(default 900 s) bounds every hold — each ending the already-200'd stream
+with the existing silent-EOF shape. Beyond the bound the honest refusal
+stands: a prompt `429 rate_limit_error` with `code: "at_capacity"` —
+never a silent queue behind the live stream.
 
 The **zombie watchdog** exists because a wedged engine child fails in the
 worst possible way: it accepts TCP, still answers `/health`, but never

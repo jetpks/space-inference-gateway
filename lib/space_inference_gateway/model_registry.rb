@@ -26,6 +26,8 @@ module SpaceInferenceGateway
         PATH_KEYS.each { |k| entry[k] = File.expand_path(entry[k]) if entry[k] }
         validate_penalties!(entry)
         validate_max_streams!(entry)
+        validate_wait_depth!(entry)
+        validate_wait_timeout_s!(entry)
         TensorfoldFlags.validate!(entry) if entry[:engine].to_s == "tensorfold"
         entry
       end
@@ -46,6 +48,39 @@ module SpaceInferenceGateway
             "max_streams must be an Integer >= 1, got #{declared.inspect}"
     end
     private :validate_max_streams!
+
+    # wait_depth (I11): the per-alias bound on how many streaming requests
+    # may be HELD in the wait queue beyond max_streams before refusal.
+    # Default 0 — byte-identical behavior for every alias that doesn't opt
+    # in: a capacity overflow stays the prompt 429 it has been since the
+    # 2026-11-28 shakedown. Same policy as max_streams: a key that reads as
+    # a tuned knob but cannot act is refused at load, naming the offender.
+    def validate_wait_depth!(entry)
+      declared = entry[:wait_depth]
+      return if declared.nil?
+
+      return if declared.is_a?(Integer) && declared >= 0
+
+      raise ArgumentError,
+            "wait_depth must be an Integer >= 0, got #{declared.inspect}"
+    end
+    private :validate_wait_depth!
+
+    # wait_timeout_s (I11): the per-alias valve bounding every hold — an
+    # expired waiter is removed from the queue and its already-200'd stream
+    # ends with the existing mid-stream failure shape. Default 900 s: a held
+    # head-of-queue request waits at most wait_depth generations, each
+    # minutes on flash-next, so 900 s bounds a whole hold, not a turn.
+    def validate_wait_timeout_s!(entry)
+      declared = entry[:wait_timeout_s]
+      return if declared.nil?
+
+      return if declared.is_a?(Integer) && declared.positive?
+
+      raise ArgumentError,
+            "wait_timeout_s must be an Integer > 0, got #{declared.inspect}"
+    end
+    private :validate_wait_timeout_s!
 
     # A penalty key the engine does not accept would be dropped in silence,
     # leaving config that reads as a tuned knob and does nothing - the same

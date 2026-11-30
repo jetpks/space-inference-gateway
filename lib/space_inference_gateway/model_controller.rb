@@ -1,11 +1,15 @@
 # frozen_string_literal: true
 
+require "async/condition"
 require "async/semaphore"
 require "dry/monads"
 require_relative "metrics"
 
 module SpaceInferenceGateway
-  class ModelController
+  # Grown by I11's wait-queue machinery (reserve_or_wait, the per-alias
+  # FIFO queue, mint-on-release inside the gate, drain-on-teardown) —
+  # features, not drift.
+  class ModelController # rubocop:disable Metrics/ClassLength
     include Dry::Monads[:result]
 
     # Consecutive generation-path failures — no response at all, from either
@@ -22,6 +26,27 @@ module SpaceInferenceGateway
 
     # Default per-alias in-flight generation limit (see #reserve_generation).
     DEFAULT_MAX_STREAMS = 1
+
+    # Wait-queue defaults (I11). wait_depth 0 means the alias never queues:
+    # a capacity overflow stays the prompt 429 it has been since the
+    # 2026-11-28 shakedown — byte-identical behavior for every alias that
+    # doesn't opt in. wait_timeout_s bounds every hold (900 s bounds a whole
+    # hold, not a turn — see the registry validation comment).
+    DEFAULT_WAIT_DEPTH = 0
+    DEFAULT_WAIT_TIMEOUT_S = 900
+
+    # A queued streaming request (I11): the handle #reserve_or_wait returns
+    # instead of a token. `state` transitions — all INSIDE the transition
+    # gate — are the verdict of the wait: :waiting (queued, FIFO), :granted
+    # (a token was minted and the condition signalled), :abandoned (the
+    # client closed while waiting), :drained (engine teardown emptied the
+    # queue), :expired (the wait_timeout_s valve fired). A woken hold task
+    # reads `state` to decide between opening the upstream and ending the
+    # already-200'd stream as a silent EOF.
+    Waiter = Struct.new(
+      :alias_name, :condition, :state, :token, :timeout_s, :enqueued_at,
+      keyword_init: true,
+    )
 
     attr_reader :registry
 
@@ -46,6 +71,12 @@ module SpaceInferenceGateway
       # once the previous one (including its reservation, when it makes one)
       # has fully completed.
       @transition_gate = Async::Semaphore.new(1)
+      # Wait-queue bookkeeping (I11): per-alias FIFO of streaming requests
+      # held beyond max_streams (each alias's wait_depth bounds its queue).
+      # The queue only ORDERS — the transition gate GRANTS: every release
+      # (end_generation) mints the head waiter's token inside the gate, so
+      # the freed-between-429-and-enqueue race is closed by construction.
+      @wait_queues = {}
     end
 
     def active_alias   = @supervisor.active_alias
@@ -77,6 +108,38 @@ module SpaceInferenceGateway
       return ensure_active(alias_name, reserve: true) if alias_name && @registry.resolve(alias_name)
 
       @transition_gate.acquire { ensure_running_default(reserve: true) }
+    end
+
+    # The streaming leg's admission decision (I11, frozen seam name). Runs
+    # INSIDE the transition gate, after the active/busy/swap decision:
+    # capacity available → Success(token) — the immediate path, byte-identical
+    # to the pre-queue behavior; capacity overflow with the alias's queue
+    # below its wait_depth → Success(Waiter) — enqueued FIFO, per alias;
+    # beyond that → Failure(:overloaded), the prompt 429. A swap refusal
+    # (:busy) is NOT queueable — the queue holds requests for the alias that
+    # is already serving. The wait itself happens OUTSIDE the gate, in the
+    # request's hold task — only these state transitions take the gate, so a
+    # waiting hold task never blocks the reactor or the gate.
+    def reserve_or_wait(alias_name)
+      @transition_gate.acquire do
+        known = alias_name && @registry.resolve(alias_name)
+        result =
+          if known
+            ensure_active_locked(alias_name, reserve: true)
+          else
+            ensure_running_default(reserve: true)
+          end
+
+        if result.failure? && result.failure == :overloaded
+          # The queue is keyed by the alias whose capacity overflowed: the
+          # named alias when known, else the active alias the unknown name
+          # was served by (the only case an unknown name can overflow — see
+          # ensure_running_default).
+          enqueue_waiter(known ? alias_name : @supervisor.active_alias)
+        else
+          result
+        end
+      end
     end
 
     # Explicit load — Failure(:unknown_model) for unregistered aliases.
@@ -138,11 +201,31 @@ module SpaceInferenceGateway
     # then delete — Hash#delete returns the deleted VALUE, which is falsy for a
     # nil alias reservation and would masquerade as "not found"; and with no
     # checkpoint between them the pair is atomic in the reactor.)
+    #
+    # I11: the release now ALSO mints the head waiter's token and signals
+    # it, INSIDE the gate — atomic with the release, so a slot freed between
+    # a 429 and an enqueue can never be handed to a new arrival ahead of the
+    # queued order (the freed-between-429-and-enqueue race is closed by
+    # construction). The gate acquisition is what makes this atomic; every
+    # release path — StreamBody#close, the failure ladders, WaitBody#close —
+    # funnels through here.
     def end_generation(token)
-      return unless @generations.key?(token)
+      @transition_gate.acquire { release_generation(token) }
+    end
 
-      @generations.delete(token)
-      Metrics::ACTIVE_GENERATIONS.set(@generations.size)
+    # A waiter abandon (C5): WaitBody#close while the request is still
+    # waiting removes it from the queue and signals it — INSIDE the gate; no
+    # token is minted; the queue shrinks. Idempotent: only a still-waiting
+    # waiter is removable, so a race with a grant or a teardown drain lands
+    # here as a no-op.
+    def abandon_waiter(waiter)
+      @transition_gate.acquire { remove_waiter(waiter, :abandoned) }
+    end
+
+    # The wait_timeout_s valve (C6): an expired waiter is removed and
+    # signalled expired — same shape and idempotency as the abandon.
+    def expire_waiter(waiter)
+      @transition_gate.acquire { remove_waiter(waiter, :expired) }
     end
 
     # with_generation for callers that bracket the pair themselves (the
@@ -200,7 +283,11 @@ module SpaceInferenceGateway
       if @supervisor.active_alias == alias_name && @supervisor.running?
         return reserve ? reserve_generation(alias_name) : Success(nil)
       end
-      return Failure(:busy) unless @generations.empty?
+      # I11: a swap is refused :busy while any waiters are queued, exactly
+      # as while generations are in flight — the queue is the active alias's
+      # admission state, and a swap would strand its waiters against a
+      # different child.
+      return Failure(:busy) unless @generations.empty? && no_waiters_queued?
 
       result = map_supervisor_result(@supervisor.swap(to: alias_name))
       record_swap_metric("load", result)
@@ -229,12 +316,133 @@ module SpaceInferenceGateway
       (entry && entry[:max_streams]) || DEFAULT_MAX_STREAMS
     end
 
+    # ── The wait queue (I11) ──────────────────────────────────────────────
+
+    # Enqueues a FIFO waiter for alias_name, or refuses :overloaded once the
+    # alias's wait_depth is reached (the default-0 case never enqueues: the
+    # refusal is byte-identical to the pre-queue behavior). Runs INSIDE the
+    # gate, called from #reserve_or_wait on a capacity overflow.
+    def enqueue_waiter(alias_name)
+      queue = (@wait_queues[alias_name] ||= [])
+      return Failure(:overloaded) if queue.size >= wait_depth_for(alias_name)
+
+      waiter = Waiter.new(
+        alias_name:  alias_name,
+        condition:   Async::Condition.new,
+        state:       :waiting,
+        token:       nil,
+        timeout_s:   wait_timeout_for(alias_name),
+        enqueued_at: Process.clock_gettime(Process::CLOCK_MONOTONIC),
+      )
+      queue.push(waiter)
+      set_wait_queue_depth
+      Success(waiter)
+    end
+
+    # Mints the head waiter's token and signals it — runs INSIDE the gate,
+    # from the release path (see #end_generation). Loops while capacity
+    # remains so a multi-slot alias (max_streams > 1) grants every waiter a
+    # batch release frees. A signal with no waiter still listening (the hold
+    # task was cancelled a moment earlier) is a no-op, and the minted token
+    # is released by that task's ensure ladder — idempotent either way.
+    def grant_head_waiters(alias_name)
+      queue = @wait_queues[alias_name]
+      return unless queue
+
+      while @generations.size < max_streams_for(alias_name) && !queue.empty?
+        waiter = queue.shift
+        waiter.token = begin_generation(alias_name)
+        waiter.state = :granted
+        observe_wait_outcome(waiter, "admitted")
+        waiter.condition.signal
+      end
+      set_wait_queue_depth
+    end
+
+    # Removes a still-waiting waiter with the given terminal outcome
+    # (abandoned | expired). Runs INSIDE the gate (see #abandon_waiter /
+    # #expire_waiter). The signal wakes the hold task only to find its
+    # waiter no longer :granted — it ends the stream as a silent EOF.
+    def remove_waiter(waiter, outcome)
+      return if waiter.state != :waiting
+
+      @wait_queues[waiter.alias_name]&.delete(waiter)
+      waiter.state = outcome
+      observe_wait_outcome(waiter, outcome)
+      set_wait_queue_depth
+      waiter.condition.signal
+    end
+
+    # Every clear_generations call site drains every queue (C3). Runs INSIDE
+    # the gate.
+    def drain_wait_queues
+      @wait_queues.each_value do |queue|
+        until queue.empty?
+          waiter = queue.shift
+          waiter.state = :drained
+          observe_wait_outcome(waiter, "drained")
+          waiter.condition.signal
+        end
+      end
+      set_wait_queue_depth
+    end
+
+    # The admissions counter's four outcome labels are exactly
+    # admitted/abandoned/drained/expired (D5); the hold-seconds histogram is
+    # observed at every wait outcome.
+    def observe_wait_outcome(waiter, outcome)
+      Metrics::WAIT_ADMISSIONS.increment(labels: { outcome: outcome })
+      Metrics::WAIT_HOLD_SECONDS.observe(
+        Process.clock_gettime(Process::CLOCK_MONOTONIC) - waiter.enqueued_at,
+      )
+    end
+
+    def set_wait_queue_depth
+      Metrics::WAIT_QUEUE_DEPTH.set(@wait_queues.values.sum(&:size))
+    end
+
+    def no_waiters_queued?
+      @wait_queues.all? { |_, queue| queue.empty? }
+    end
+
+    def wait_depth_for(alias_name)
+      entry = @registry.resolve(alias_name)
+      (entry && entry[:wait_depth]) || DEFAULT_WAIT_DEPTH
+    end
+
+    def wait_timeout_for(alias_name)
+      entry = @registry.resolve(alias_name)
+      (entry && entry[:wait_timeout_s]) || DEFAULT_WAIT_TIMEOUT_S
+    end
+
+    # The release proper, always called from INSIDE the transition gate:
+    # #end_generation wraps it in the gate, and the gate-internal paths
+    # (clear_generations) share the no-reentrancy discipline. See
+    # #end_generation for the idempotency law and the mint-on-release
+    # extension.
+    def release_generation(token)
+      return unless @generations.key?(token)
+
+      alias_name = @generations[token]
+      @generations.delete(token)
+      Metrics::ACTIVE_GENERATIONS.set(@generations.size)
+      grant_head_waiters(alias_name)
+    end
+
     # Engine teardown kills the child; its in-flight generations die with
     # it and their slots are released here. Late #end_generation calls for
-    # cleared tokens are no-ops.
+    # cleared tokens are no-ops. I11: the teardown also DRAINS every queue —
+    # the killed child's waiters are as dead as its generations. Each waiter
+    # is signalled drained and its already-200'd held stream ends with the
+    # existing mid-stream failure shape (silent EOF, wire item A3), counted
+    # with the `drained` outcome label. Runs INSIDE the gate (every call
+    # site: unload, stop_engine, zombie restart), so this is the private
+    # release path — never #end_generation, which would re-acquire the gate
+    # and deadlock the non-reentrant semaphore.
     def clear_generations
       @generations.clear
       Metrics::ACTIVE_GENERATIONS.set(0)
+      drain_wait_queues
     end
 
     def restart_active_engine
