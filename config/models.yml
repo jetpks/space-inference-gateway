@@ -683,3 +683,106 @@ models:
     env:
       FLASHNEXT_LOAD_LIMIT_GB: "120"
     readiness_timeout: 900
+
+  # ── Flash Next parallel-decode arms (2026-12-02, measured) ─────────────
+  # Metal parallel decode is a TRADE, measured on this box (space note
+  # tensorfold-parallel-decode-metal-20261202): a lone stream is always
+  # full-rate (the lone driver — bit-identical to --parallel 1), but the
+  # shared round's 16-row budget SPLITS across active streams, so each
+  # stream decodes at ~0.55x (2 active) / ~0.36x (4 active) and lower as N
+  # grows, while AGGREGATE throughput caps around +10% over serial at any
+  # N. Context buys streams: each stream's KV session is ~30 KiB/token
+  # (7.6 GiB at 262k, 1.9 at 64k, 0.95 at 32k), wired at startup against
+  # the 111.8 GiB load limit with the 24 GiB prompt cache held constant.
+  # The ladder (admission-verified): 262k -> 2 streams, 131k -> 4,
+  # 64k -> 8, 32k -> 16 — MAXR, the hard engine ceiling (16 sessions).
+  # 262k at --parallel 4 REFUSES (startup plan 125.25 GiB vs the limit).
+  # Pick by workload: deep conversations stay on the default alias
+  # (tf-qwen3.8-flash-next-4bit); bursts/fan-outs of small generations
+  # take the small-context arms. All arms share port 8080 (single-flight
+  # hot-swap): loading one unloads the other — never run two at once.
+  # max_streams must match max_num_seqs or the gateway serializes at 1
+  # before the engine ever sees the overlap; wait_depth lets bursts past
+  # the cap queue FIFO instead of the honest 429.
+  tf-qwen3.8-flash-next-parallel2:
+    # Full-context pair serving. Admission-verified 2026-12-02: wired
+    # 82.1 GiB (base 74.4 + one 7.6 GiB session), cache 24 intact.
+    # Measured: 2 concurrent = 32 tok/s each (vs 57-59 solo), pair
+    # makespan 25.3 s vs 33.5 s serial (+24%); 4 concurrent = 62.4 s
+    # makespan, WORSE than serial 58.3 s — this arm is for exactly-two
+    # deep simultaneous conversations, not more.
+    engine: tensorfold
+    model: TensorFold/Qwen3.8-Flash-Next-TFQ-Balanced
+    port: 8080
+    venv: /opt/homebrew/bin/tensorfold
+    enable_thinking: true
+    supports_reasoning: true
+    max_tokens: 32768
+    max_num_seqs: 2
+    max_streams: 2
+    wait_depth: 2
+    context: 262144
+    extra_args: ["--ple-on-ssd", "--prompt-cache-gib", "24"]
+    env:
+      FLASHNEXT_LOAD_LIMIT_GB: "120"
+    readiness_timeout: 900
+  tf-qwen3.8-flash-next-parallel4-131k:
+    # Four streams at half context. Cache 24 still fits (each session
+    # 3.8 GiB; plan ~106 vs the 111.8 limit). For mixed-depth fleets:
+    # deep conversations past 131k cannot run here at all.
+    engine: tensorfold
+    model: TensorFold/Qwen3.8-Flash-Next-TFQ-Balanced
+    port: 8080
+    venv: /opt/homebrew/bin/tensorfold
+    enable_thinking: true
+    supports_reasoning: true
+    max_tokens: 32768
+    max_num_seqs: 4
+    max_streams: 4
+    wait_depth: 4
+    context: 131072
+    extra_args: ["--ple-on-ssd", "--prompt-cache-gib", "24"]
+    env:
+      FLASHNEXT_LOAD_LIMIT_GB: "120"
+    readiness_timeout: 900
+  tf-qwen3.8-flash-next-parallel8-64k:
+    # Eight streams at 64k. Admission-verified 2026-12-02. Aggregate
+    # still ~+10% over serial — the value is 8th-client latency and
+    # fan-out throughput, not raw speed.
+    engine: tensorfold
+    model: TensorFold/Qwen3.8-Flash-Next-TFQ-Balanced
+    port: 8080
+    venv: /opt/homebrew/bin/tensorfold
+    enable_thinking: true
+    supports_reasoning: true
+    max_tokens: 16384
+    max_num_seqs: 8
+    max_streams: 8
+    wait_depth: 8
+    context: 65536
+    extra_args: ["--ple-on-ssd", "--prompt-cache-gib", "24"]
+    env:
+      FLASHNEXT_LOAD_LIMIT_GB: "120"
+    readiness_timeout: 900
+  tf-qwen3.8-flash-next-parallel16-32k:
+    # The MAXR ceiling: 16 concurrent streams at 32k context (15 extra
+    # 0.95 GiB sessions; plan ~109 vs the 111.8 limit). Small-generation
+    # fan-out arm: every stream decodes slowly (~1 token/round each as
+    # the 16-row budget splits 16 ways) but aggregate throughput roughly
+    # doubles vs serial — see the note's conc16 receipt. Prompts past
+    # ~24k cannot run here.
+    engine: tensorfold
+    model: TensorFold/Qwen3.8-Flash-Next-TFQ-Balanced
+    port: 8080
+    venv: /opt/homebrew/bin/tensorfold
+    enable_thinking: true
+    supports_reasoning: true
+    max_tokens: 8192
+    max_num_seqs: 16
+    max_streams: 16
+    wait_depth: 16
+    context: 32768
+    extra_args: ["--ple-on-ssd", "--prompt-cache-gib", "24"]
+    env:
+      FLASHNEXT_LOAD_LIMIT_GB: "120"
+    readiness_timeout: 900
