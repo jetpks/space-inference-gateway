@@ -812,6 +812,14 @@ models:
     # Sizing: publisher card for the same 4.60-bpw family = 21.68 GB GPU
     # text + 20.48 GB PLE; receipts ran 1,048,576 context on an M5 Max.
     # 262k here matches the default arm's window on this 128 GiB box.
+    #
+    # 2026-12-11: this arm runs the NATIVE qwen4 engine, which prefills
+    # 16 rows at a time on every pre-M5 Mac (wide prefill needs tensor
+    # units) — 16 tok/s decode / ~40 tok/s prefill measured here. TF >=
+    # 1.4.0 also serves the V2b packs on that engine, so the "unloadable"
+    # note above is history. The fast path on this box is the Flash Next
+    # engine with an MLX checkpoint: the two arms below. Kept as the
+    # TFQ-pack reference.
     engine: tensorfold
     model: aakaashj/Qwen4-35B-A3B-TFQ-Ultra
     port: 8080
@@ -820,4 +828,57 @@ models:
     max_num_seqs: 1
     wait_depth: 2
     context: 262144
+    readiness_timeout: 900
+  # Qwen4-35B-A3B on the FLASH NEXT engine (TF >= 1.4.0; 4-bit load fixed in
+  # 1.4.2): the same engine as the flash-next fleet, re-shaped for the 35B
+  # geometry. TF routes by checkpoint layout — TFQ packs go to the native
+  # qwen4 engine (16-row prefill on pre-M5 Macs), MLX-affine checkpoints go
+  # here with 8,192-row prompt chunks. Both packs ship tokenizer.json and
+  # chat_template.jinja, so nothing has to be dropped into the snapshot.
+  # Neither carries an MTP head (drafts: copies only).
+  #
+  # --ple-on-ssd is deliberately NOT passed: the PLE n-gram tables stay
+  # resident (14 GiB of the 4-bit pack, 23.5 GiB of the 8-bit), which is
+  # where the decode numbers below come from — on SSD the tables cost
+  # ~35% decode on misses (upstream M5 Ultra, PR #7036). 8-bit resident
+  # wires ~65 GiB, so FLASHNEXT_LOAD_LIMIT_GB is raised as the flash-next
+  # arms do. max_num_seqs 1: the single-stream operating point, as measured;
+  # raise only with a measured multi-stream run.
+  #
+  # Weights: 4-bit 29.95 GiB (every linear at 4-bit g64, including embed and
+  # lm_head; routers + vision tower BF16). 8-bit 55.77 GiB (everything
+  # 8-bit g64). Upstream on an M4 Max 128 GB, 4-bit, --context 16384
+  # --parallel 1: decode 149-156 tok/s, cold prefill 1,640-1,700 tok/s (PR
+  # #7338); 8-bit on an M5 Max: ~106 tok/s, ~4,300 tok/s (PR #6394).
+  # Single-flight: loading either SWAPS the engine, so the flash-next fleet
+  # stops and its prompt cache goes cold.
+  tf-qwen4-35b-a3b-4bit:
+    engine: tensorfold
+    model: mlx-community/Qwen4-35B-A3B-4bit
+    port: 8080
+    venv: /opt/homebrew/bin/tensorfold
+    enable_thinking: true
+    supports_reasoning: true
+    max_tokens: 32768
+    max_num_seqs: 1
+    wait_depth: 2
+    context: 262144
+    extra_args: ["--prompt-cache-gib", "24"]
+    env:
+      FLASHNEXT_LOAD_LIMIT_GB: "120"
+    readiness_timeout: 900
+  tf-qwen4-35b-a3b-8bit:
+    engine: tensorfold
+    model: mlx-community/Qwen4-35B-A3B-8bit
+    port: 8080
+    venv: /opt/homebrew/bin/tensorfold
+    enable_thinking: true
+    supports_reasoning: true
+    max_tokens: 32768
+    max_num_seqs: 1
+    wait_depth: 2
+    context: 262144
+    extra_args: ["--prompt-cache-gib", "24"]
+    env:
+      FLASHNEXT_LOAD_LIMIT_GB: "120"
     readiness_timeout: 900
