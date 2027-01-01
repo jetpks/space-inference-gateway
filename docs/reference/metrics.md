@@ -1,8 +1,8 @@
 # Reference: metrics
 
 `GET /metrics` serves Prometheus text exposition (0.0.4). No auth — in
-production it's routed through Caddy TLS (`/metrics` is in the vhost's `@api`
-matcher) and the VLAN is the boundary. All families are `sig_`-prefixed.
+production it's reachable through the same TLS front as `/v1`, and the VLAN
+is the boundary. All families are `sig_`-prefixed.
 
 Two design principles shape what you'll see:
 
@@ -59,8 +59,8 @@ tear-down — see [the wait-queue semantics](http-api.md#concurrency-and-streami
 
 ## Scraping and dashboard
 
-Prometheus scrapes **through the TLS edge** — that's why `/metrics` shares
-the Caddy route with `/v1/*`. The operator-applied snippet lives at
+Prometheus scrapes over TLS from outside the studio — `/metrics` is reachable
+on the same front as `/v1/*`. The operator-applied snippet lives at
 [`deploy/observability/prometheus-scrape.yml`](../../deploy/observability/prometheus-scrape.yml):
 
 ```yaml

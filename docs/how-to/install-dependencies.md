@@ -2,90 +2,76 @@
 
 What has to exist on each machine before the gateway runs. The reference
 deployment is a Mac Studio (`studio.slush.systems`) serving inference, with
-laptops as clients.
+laptops as clients. Nothing here is automated — every step is a command run
+once by hand. The paths matter: `config/models.yml` names them, so install
+where it expects or edit its `venv:` keys to match.
 
-**Most studio-side setup is automated.** The
-[Ansible playbook](deploy-on-the-studio.md) installs Ruby, the engine venvs,
-and the Caddy build on every apply. This page covers the handful of manual
-prerequisites the playbook assumes, explains what it installs (so you know
-what you're getting), and covers the laptop side, which has no automation.
+## On the studio
 
-## On the studio — manual prerequisites
-
-The playbook runs user-level (no root, no `become`) and expects these on the
-box already:
-
-1. **Homebrew**, with these packages:
-
-   ```sh
-   brew install mise go python@3.12 ansible 1password-cli
-   ```
-
-   The playbook invokes `mise`, `go`, and `python3.12` at their
-   `/opt/homebrew/bin` paths, uses the Homebrew `ansible` (its bundled
-   collections cover everything in `deploy/ansible/requirements.yaml`), and
-   *verifies* `op` is present without installing it.
-
-2. **A 1Password service-account token** at `~/.config/secret/op`
-   (mode 0600), as a shell snippet:
-
-   ```sh
-   export OP_SERVICE_ACCOUNT_TOKEN=ops_...
-   ```
-
-   `op` does not read this file on its own — `run-caddy.sh` sources it, then
-   fetches the DigitalOcean API key via
-   `op read 'op://ansible/digitalocean-certbot-token/token'` for Caddy's
-   DNS-01 challenge. The playbook never creates or reads this file.
-
-3. **Model artifacts** in `~/.cache/huggingface/hub`. The engines download
-   models from Hugging Face automatically on first load, but the supervisor's
-   120 s readiness window won't cover a multi-GB download — pre-fetch big
-   models (see the [tutorial](../tutorial.md#3-pre-fetch-the-model)) or let a
-   failed first load finish downloading in the background and retry.
-
-## On the studio — what the playbook installs
-
-You don't run these by hand; this is what an apply produces, for orientation
-and debugging:
-
-| Piece | Where | Why |
-|---|---|---|
-| Ruby 4.0.10 via mise (the `4.0` prefix symlink — see the security floor: 4.0.9 and earlier are vulnerable, the gemspec refuses them) | `~/.local/share/mise/installs/ruby/4.0/bin` | the launcher puts this on `PATH` explicitly so launchd gets the right interpreter without a login shell |
-| Gateway checkout + bundle | `~/src/space-inference-gateway` | runtime checkout, pulled and `bundle install`ed on every apply |
-| optiq venv | `~/.venv-optiq` (`mlx-optiq==0.3.5`) | the `optiq serve` engine; the binary is `~/.venv-optiq/bin/optiq` |
-| mlx venv | `~/.venv-vllm-metal` (`mlx-lm==0.31.3`) | the `mlx_lm.server` engine. The name is historical — it matches `config/models.yml` `venv:` paths, **do not rename one without the other** |
-| Caddy with the DigitalOcean DNS plugin | `~/caddy-build/caddy` | see below |
-
-### Why Caddy is built with xcaddy
-
-TLS at the edge needs a real Let's Encrypt cert, and the studio sits on a
-private VLAN with no inbound HTTP-01 path — so the ACME challenge must be
-**DNS-01** against DigitalOcean DNS. Homebrew's stock `caddy` ships no
-third-party DNS providers, the old caddyserver Homebrew tap is gone (404),
-and xcaddy isn't in homebrew-core; hence the playbook does
-`go install …/xcaddy@latest` and then:
+### 1. Homebrew, mise, Ruby
 
 ```sh
-xcaddy build --with github.com/caddy-dns/digitalocean
+brew install mise python@3.12
+mise use -g ruby@4.0.10      # anything ≥ 4.0.10; 4.0.9 and earlier are vulnerable and the gemspec refuses them
 ```
 
-Verify a build: `~/caddy-build/caddy list-modules | grep digitalocean` →
-`dns.providers.digitalocean`.
+`mise` installs the latest 4.0.x and keeps a `4.0` symlink under
+`~/.local/share/mise/installs/ruby/` — the path the
+[launcher](deploy-on-the-studio.md#2-the-launcher) puts on `PATH`.
 
-## On a client laptop
+### 2. The engines
 
-Two rules, both consequences of the macOS Local Network privacy gate (full
-story in the [architecture explanation](../explanation/architecture.md#the-tcc-gate)):
+Each engine is installed on its own; the registry's `venv:` key points at
+exactly the path shown.
 
-1. **Use the system Python.** The loopback shim must run under
-   `/usr/bin/python3` — an Apple-platform binary exempt from the LAN gate. Do
-   not substitute a Homebrew/mise Python; it would be gated like any other
-   binary. Nothing to install: the shim is stdlib-only precisely so the stock
-   interpreter can run it.
-2. **Install the clients normally** (`pi`, `opencode`) — they'll talk to
-   `127.0.0.1`, never the LAN. Wiring them up is
-   [connect clients](connect-clients.md).
+| Engine | Install | Path the registry expects | Registered users |
+|---|---|---|---|
+| `mlx-vlm` | `/opt/homebrew/bin/python3.12 -m venv ~/.venv-mlx-vlm` then `~/.venv-mlx-vlm/bin/pip install 'mlx-vlm==0.7.10'` | `~/.venv-mlx-vlm/bin/mlx_vlm.server` | 24 of 36 aliases, including the default |
+| `optiq` | `/opt/homebrew/bin/python3.12 -m venv ~/.venv-optiq` then `~/.venv-optiq/bin/pip install 'mlx-optiq==0.3.5'` | `~/.venv-optiq/bin/optiq` | 1 alias |
+| `mlx` | `/opt/homebrew/bin/python3.12 -m venv ~/.venv-vllm-metal` then `~/.venv-vllm-metal/bin/pip install 'mlx-lm==0.31.3'` | `~/.venv-vllm-metal/bin/python` | 0 aliases today |
+| `tensorfold` | `brew install ashhart/tensorfold/tensorfold` | `/opt/homebrew/bin/tensorfold` | 11 aliases |
+
+Three things to know:
+
+- **mlx-vlm gets its own venv, deliberately.** It resolves its own `mlx-lm`
+  and `transformers`; a transitive bump inside a shared venv would put all
+  24 aliases that run on it at risk. The `~/.venv-vllm-metal` name is
+  historical (it predates the mlx-vlm split) and no alias uses it today —
+  but it matches `config/models.yml`, so don't rename one without the other.
+- **TensorFold is a Zig binary, not a venv.** It serves MLX checkpoints
+  straight from the HF cache with no Python. Upgrade it by hand, and read
+  the registry's `tf-` comments first: each arm records the TF release it
+  was qualified on (1.3.2 for the first arms, 1.4.2 for the Qwen4-35B MLX
+  arms), and TF checks quant mode and tensor shape at *serve* time, so an
+  upgrade can turn a working alias into one that 504s on every load.
+- **0.7.10 is the mlx-vlm version the normalizer is written against.** Its
+  0.7 wire ships every delta key as an explicit `null`; earlier releases
+  shaped deltas differently.
+
+### 3. Model artifacts
+
+```sh
+mkdir -p ~/.cache/huggingface/hub
+```
+
+Engines download from Hugging Face on first load, but the supervisor's
+readiness window (120 s default, up to 900 s) won't cover a multi-GB
+download — pre-fetch anything big. Two artifacts are worth naming:
+
+```sh
+# The default alias's speculative-decoding drafter (--draft-model). A
+# drafter that fails to load is SILENT — requests answer at baseline decode
+# rather than erroring — so fetch it before the first launch:
+~/.venv-mlx-vlm/bin/hf download mlx-community/Qwen3.8-27B-MTP-mxfp8
+
+# The default alias's own checkpoint:
+~/.venv-mlx-vlm/bin/hf download mlx-community/Qwen3.8-27B-mxfp8
+```
+
+TensorFold's own repacks are pulled with `tensorfold pull <repo-id>`. TF
+≥ 1.3.5 also reads what `hf download` put in the hub cache (it resolves the
+hub's shared blob store; 1.3.2 could not). The tutorial's
+[pre-fetch step](../tutorial.md#3-pre-fetch-the-model) covers the rest.
 
 ## On a dev machine
 
@@ -97,17 +83,21 @@ bundle exec rspec && bundle exec rubocop
 ```
 
 The suite runs entirely against fake upstreams — no engine or model required.
-Running the real thing locally additionally needs the mlx venv (tutorial,
-step 0).
+Running the real thing locally additionally needs the mlx-vlm venv and a
+model (tutorial, "What you need").
+
+## On a client laptop
+
+Nothing beyond the clients themselves — see
+[connect clients](connect-clients.md).
 
 ## Verification
 
 | Check | Expect |
 |---|---|
-| `op --version` | prints a version (playbook hard-fails without it) |
-| `test -f ~/.config/secret/op && stat -f %Lp ~/.config/secret/op` | `600` |
 | `mise which ruby` | `~/.local/share/mise/installs/ruby/4.0/bin/ruby` (resolves to 4.0.10) |
+| `~/.venv-mlx-vlm/bin/mlx_vlm.server --help` | mlx-vlm usage text |
+| `ls ~/.cache/huggingface/hub/models--mlx-community--Qwen3.8-27B-MTP-mxfp8` | the drafter's snapshot dir |
 | `~/.venv-optiq/bin/optiq --help` | optiq usage text |
 | `~/.venv-vllm-metal/bin/python -c 'import mlx_lm'` | exits 0 |
-| `~/caddy-build/caddy list-modules \| grep digitalocean` | `dns.providers.digitalocean` |
-| `/usr/bin/python3 --version` (laptop) | the Apple-shipped Python |
+| `/opt/homebrew/bin/tensorfold --version` | a release ≥ the one your `tf-` arms were qualified on |

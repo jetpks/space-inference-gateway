@@ -1,4 +1,0 @@
----
-- name: space-inference-gateway | configure on Darwin
-  include_tasks: Darwin.yaml
-  when: ansible_facts['os_family'] == 'Darwin'
