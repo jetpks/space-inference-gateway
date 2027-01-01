@@ -2,78 +2,76 @@
 
 What has to exist on each machine before the gateway runs. The reference
 deployment is a Mac Studio (`studio.slush.systems`) serving inference, with
-laptops as clients.
+laptops as clients. Nothing here is automated — every step is a command run
+once by hand. The paths matter: `config/models.yml` names them, so install
+where it expects or edit its `venv:` keys to match.
 
-**Most studio-side setup is automated.** The
-[Ansible playbook](deploy-on-the-studio.md) installs Ruby, the engine venvs,
-the MTP drafter, and the gateway's launchd agent on every apply. This page
-covers the handful of manual prerequisites the playbook assumes and explains
-what it installs, so you know what you're getting. The client side needs
-nothing beyond the clients themselves — see
-[connect clients](connect-clients.md).
+## On the studio
 
-## On the studio — manual prerequisites
+### 1. Homebrew, mise, Ruby
 
-The playbook runs user-level (no root, no `become`) and expects these on the
-box already:
+```sh
+brew install mise python@3.12
+mise use -g ruby@4.0.10      # anything ≥ 4.0.10; 4.0.9 and earlier are vulnerable and the gemspec refuses them
+```
 
-1. **Homebrew**, with these packages:
+`mise` installs the latest 4.0.x and keeps a `4.0` symlink under
+`~/.local/share/mise/installs/ruby/` — the path the
+[launcher](deploy-on-the-studio.md#2-the-launcher) puts on `PATH`.
 
-   ```sh
-   brew install mise python@3.12 ansible
-   ```
+### 2. The engines
 
-   The playbook invokes `mise` and `python3.12` at their `/opt/homebrew/bin`
-   paths and uses the Homebrew `ansible` (its bundled collections cover
-   everything in `deploy/ansible/requirements.yaml`).
+Each engine is installed on its own; the registry's `venv:` key points at
+exactly the path shown.
 
-   The playbook also builds and runs a TLS reverse proxy in front of the
-   gateway. That step has needs of its own — `go` and `1password-cli` from
-   Homebrew, and a service-account token file it reads at runtime — which
-   belong to the proxy, not to the gateway. The playbook's own README lists
-   them: [`deploy/ansible/README.md`](../../deploy/ansible/README.md).
+| Engine | Install | Path the registry expects | Registered users |
+|---|---|---|---|
+| `mlx-vlm` | `/opt/homebrew/bin/python3.12 -m venv ~/.venv-mlx-vlm` then `~/.venv-mlx-vlm/bin/pip install 'mlx-vlm==0.7.10'` | `~/.venv-mlx-vlm/bin/mlx_vlm.server` | 24 of 36 aliases, including the default |
+| `optiq` | `/opt/homebrew/bin/python3.12 -m venv ~/.venv-optiq` then `~/.venv-optiq/bin/pip install 'mlx-optiq==0.3.5'` | `~/.venv-optiq/bin/optiq` | 1 alias |
+| `mlx` | `/opt/homebrew/bin/python3.12 -m venv ~/.venv-vllm-metal` then `~/.venv-vllm-metal/bin/pip install 'mlx-lm==0.31.3'` | `~/.venv-vllm-metal/bin/python` | 0 aliases today |
+| `tensorfold` | `brew install ashhart/tensorfold/tensorfold` | `/opt/homebrew/bin/tensorfold` | 11 aliases |
 
-2. **TensorFold**, for the `tensorfold` engine (see below):
+Three things to know:
 
-   ```sh
-   brew install ashhart/tensorfold/tensorfold
-   ```
+- **mlx-vlm gets its own venv, deliberately.** It resolves its own `mlx-lm`
+  and `transformers`; a transitive bump inside a shared venv would put all
+  24 aliases that run on it at risk. The `~/.venv-vllm-metal` name is
+  historical (it predates the mlx-vlm split) and no alias uses it today —
+  but it matches `config/models.yml`, so don't rename one without the other.
+- **TensorFold is a Zig binary, not a venv.** It serves MLX checkpoints
+  straight from the HF cache with no Python. Upgrade it by hand, and read
+  the registry's `tf-` comments first: each arm records the TF release it
+  was qualified on (1.3.2 for the first arms, 1.4.2 for the Qwen4-35B MLX
+  arms), and TF checks quant mode and tensor shape at *serve* time, so an
+  upgrade can turn a working alias into one that 504s on every load.
+- **0.7.10 is the mlx-vlm version the normalizer is written against.** Its
+  0.7 wire ships every delta key as an explicit `null`; earlier releases
+  shaped deltas differently.
 
-3. **Model artifacts** in `~/.cache/huggingface/hub`. The engines download
-   models from Hugging Face automatically on first load, but the supervisor's
-   readiness window won't cover a multi-GB download — pre-fetch big models
-   (see the [tutorial](../tutorial.md#3-pre-fetch-the-model)) or let a
-   failed first load finish downloading in the background and retry. The
-   playbook pre-fetches one artifact itself (the MTP drafter, below) and
-   otherwise only ensures the directory exists.
+### 3. Model artifacts
 
-## On the studio — what the playbook installs
+```sh
+mkdir -p ~/.cache/huggingface/hub
+```
 
-You don't run these by hand; this is what an apply produces, for orientation
-and debugging:
+Engines download from Hugging Face on first load, but the supervisor's
+readiness window (120 s default, up to 900 s) won't cover a multi-GB
+download — pre-fetch anything big. Two artifacts are worth naming:
 
-| Piece | Where | Why |
-|---|---|---|
-| Ruby 4.0.10 via mise (the `4.0` prefix symlink — the security floor: 4.0.9 and earlier are vulnerable, the gemspec refuses them) | `~/.local/share/mise/installs/ruby/4.0/bin` | the launcher puts this on `PATH` explicitly so launchd gets the right interpreter without a login shell |
-| Gateway checkout + bundle | `~/src/space-inference-gateway` | runtime checkout, pulled and `bundle install`ed on every apply |
-| mlx-vlm venv | `~/.venv-mlx-vlm` (`mlx-vlm==0.7.10`) | the `mlx_vlm.server` engine — what 24 of the registry's 36 aliases run on, including the default. Its own venv, deliberately: mlx-vlm resolves its own `mlx-lm` and `transformers`, and a transitive bump inside a shared venv would put all of those aliases at risk |
-| MTP drafter | `~/.cache/huggingface/hub/models--mlx-community--Qwen3.8-27B-MTP-mxfp8` | the speculative-decoding drafter the default alias launches with (`--draft-model`). A drafter that fails to load is *silent* — requests answer at baseline decode rather than erroring — so it is fetched ahead of the first launch |
-| optiq venv | `~/.venv-optiq` (`mlx-optiq==0.3.5`) | the `optiq serve` engine; the binary is `~/.venv-optiq/bin/optiq`. One alias uses it |
-| mlx venv | `~/.venv-vllm-metal` (`mlx-lm==0.31.3`) | the `mlx_lm.server` engine. The name is historical and no alias currently uses it, but it matches `config/models.yml` `venv:` paths — **do not rename one without the other** |
+```sh
+# The default alias's speculative-decoding drafter (--draft-model). A
+# drafter that fails to load is SILENT — requests answer at baseline decode
+# rather than erroring — so fetch it before the first launch:
+~/.venv-mlx-vlm/bin/hf download mlx-community/Qwen3.8-27B-MTP-mxfp8
 
-### TensorFold — the one engine the playbook does not install
+# The default alias's own checkpoint:
+~/.venv-mlx-vlm/bin/hf download mlx-community/Qwen3.8-27B-mxfp8
+```
 
-The `tensorfold` engine (`brew install ashhart/tensorfold/tensorfold`) is a
-Zig binary, not a Python venv, and `config/models.yml` points every `tf-`
-alias at `/opt/homebrew/bin/tensorfold`. It is **not** in the playbook
-today: install it by hand on a new box, and upgrade it by hand (the
-registry's comments record which TF release each arm was qualified on —
-1.3.2 for the first arms, 1.4.2 for the Qwen4-35B MLX arms). TensorFold
-serves MLX checkpoints straight from the HF cache, so its model artifacts
-are the same `~/.cache/huggingface/hub` as everyone else's; use
-`tensorfold pull <repo-id>` rather than `hf download` for its repacks, since
-TF ≥ 1.3.5 resolves the hub's shared blob store that older releases could
-not.
+TensorFold's own repacks are pulled with `tensorfold pull <repo-id>`. TF
+≥ 1.3.5 also reads what `hf download` put in the hub cache (it resolves the
+hub's shared blob store; 1.3.2 could not). The tutorial's
+[pre-fetch step](../tutorial.md#3-pre-fetch-the-model) covers the rest.
 
 ## On a dev machine
 
@@ -87,6 +85,11 @@ bundle exec rspec && bundle exec rubocop
 The suite runs entirely against fake upstreams — no engine or model required.
 Running the real thing locally additionally needs the mlx-vlm venv and a
 model (tutorial, "What you need").
+
+## On a client laptop
+
+Nothing beyond the clients themselves — see
+[connect clients](connect-clients.md).
 
 ## Verification
 

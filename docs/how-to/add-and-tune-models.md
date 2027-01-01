@@ -212,13 +212,19 @@ than getting a 429.
 bundle exec rspec                      # the registry is loaded by the suite; typos surface here
 git commit -am 'registry: add my-model'
 git push
-ssh eric@studio.slush.systems 'bash -s' < deploy/run.sh
 ```
 
-The apply pulls the runtime checkout and restarts the gateway. (Local
-escape hatch: edit `~/src/space-inference-gateway/config/models.yml` on the
-studio and `launchctl kickstart -k gui/$(id -u)/com.slushsystems.space-inference-gateway`
-— but the next apply will overwrite uncommitted edits.)
+Then on the studio, update the runtime checkout and restart (the
+[deploy how-to](deploy-on-the-studio.md#operating-it)):
+
+```sh
+cd ~/src/space-inference-gateway && git pull && bundle install
+launchctl kickstart -k gui/$(id -u)/com.slushsystems.space-inference-gateway
+```
+
+(Local escape hatch: edit `~/src/space-inference-gateway/config/models.yml`
+on the studio and kickstart — but a later `git pull` that touches the file
+will refuse rather than overwrite it. Commit registry changes instead.)
 
 ## Verify
 

@@ -1,52 +1,73 @@
 # How-to: deploy on the studio
 
-Deploy the gateway on `studio.slush.systems` (macOS, user-level launchd —
-no root, no `become`). The whole deploy is one Ansible playbook; the
-[manual prerequisites](install-dependencies.md) (Homebrew packages,
-TensorFold) must exist first.
+Run the gateway on `studio.slush.systems` under launchd: a runtime checkout,
+a launcher script, and one user agent with `KeepAlive`. User-level — no
+root — and no automation: three files put in place once, then left alone.
+The [dependencies](install-dependencies.md) must exist first.
 
-## Deploy
+## 1. The runtime checkout
 
 ```sh
-# from anywhere, no checkout needed:
-ssh eric@studio.slush.systems 'bash -s' < deploy/run.sh
-
-# or on the studio, from a clone:
-./deploy/run.sh
+git clone https://github.com/jetpks/space-inference-gateway.git ~/src/space-inference-gateway
+cd ~/src/space-inference-gateway && bundle install
 ```
 
-That's the entire procedure — edit config, commit, push, run it again to
-roll out. Details of the machinery are in
-[deploy/ansible/README.md](../../deploy/ansible/README.md); the short version:
+## 2. The launcher
 
-- `deploy/run.sh` wraps **`ansible-pull`**, which clones the repo into a fresh
-  temp checkout and runs the playbook from *there* — not from
-  `~/src/space-inference-gateway`, which the playbook itself updates
-  (avoiding the self-modifying-playbook problem).
-- Concurrent runs are serialized by an atomic-`mkdir` lock at
-  `~/.deploy-run.lock` (macOS has no `flock(1)`); a dead holder's lock is
-  reclaimed automatically.
-- A small controller venv (`~/.venv-ansible`) is bootstrapped on first run —
-  Homebrew's Pythons are PEP-668 externally-managed, so the modules ansible
-  needs (`packaging`, `virtualenv`) get their own interpreter.
-- `force_handlers = True`: a mid-run failure still flushes restarts rather
-  than leaving stale config running.
-- Overrides: `GATEWAY_REPO=…` for the repo URL, `ANSIBLE_EXTRA='-e k=v'` for
-  extra vars.
+`~/src/space-inference-gateway/run-gateway.sh` (the path is gitignored, so
+it survives `git pull`):
 
-An apply converges, in order: Homebrew `PATH` in `~/.zprofile` → Ruby 4.0
-via mise (resolves to the `.ruby-version` floor, 4.0.10) → git pull of
-`~/src/space-inference-gateway` → **`bundle install`** (load-bearing: always
-before a gateway restart) → engine venvs (`~/.venv-optiq`,
-`~/.venv-vllm-metal`, `~/.venv-mlx-vlm`) → HF cache dir and the MTP drafter
-pre-fetch → gateway launchd agent. Restarts only fire on change, via
-handlers. (The playbook then also provisions a TLS reverse proxy in front of
-the gateway on `:443`; that is the proxy's concern and is documented only in
-the playbook's README.)
+```sh
+#!/bin/bash
+export PORT=9292
+RUBYBIN="$HOME/.local/share/mise/installs/ruby/4.0/bin"
+export PATH="$RUBYBIN:/opt/homebrew/bin:/usr/sbin:/sbin:/usr/bin:/bin"
+cd "$HOME/src/space-inference-gateway" || exit 1
+exec env -u RUBYOPT bundle exec ruby bin/space-inference-gateway
+```
+
+`chmod +x` it. Every line earns its place: launchd provides no login shell,
+so the mise Ruby (`4.0` is the prefix symlink — stable across patch
+releases) and Homebrew go on `PATH` explicitly; `env -u RUBYOPT` clears any
+inherited `RUBYOPT`; and `PORT=9292` is the only
+[env var](../reference/configuration.md#environment-variables) production
+sets — every other one runs at its code default.
+
+## 3. The launchd agent
+
+`~/Library/LaunchAgents/com.slushsystems.space-inference-gateway.plist`
+(plists take literal absolute paths — `~` is not expanded):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.slushsystems.space-inference-gateway</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/eric/src/space-inference-gateway/run-gateway.sh</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/Users/eric/Library/Logs/space-inference-gateway.log</string>
+  <key>StandardErrorPath</key><string>/Users/eric/Library/Logs/space-inference-gateway.log</string>
+</dict>
+</plist>
+```
+
+Register it once:
+
+```sh
+mkdir -p ~/Library/Logs ~/Library/LaunchAgents
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.slushsystems.space-inference-gateway.plist
+```
+
+`bootstrap` refuses if the agent is already loaded — that's fine; it means a
+previous boot registered it, and `KeepAlive` has been keeping it up.
 
 ## What ends up running
-
-One launchd user agent, `RunAtLoad` + `KeepAlive`:
 
 | | |
 |---|---|
@@ -54,19 +75,14 @@ One launchd user agent, `RunAtLoad` + `KeepAlive`:
 | runs | `~/src/space-inference-gateway/run-gateway.sh` |
 | listens | `127.0.0.1:9292` |
 | log | `~/Library/Logs/space-inference-gateway.log` |
+| engine children | `~/Library/Logs/space-inference-gateway/<alias>.log` |
 
-**`run-gateway.sh`** (templated by the playbook) puts the mise Ruby and
-Homebrew on `PATH` explicitly (launchd provides no login shell), exports
-`PORT=9292`, and `exec env -u RUBYOPT bundle exec ruby bin/space-inference-gateway`.
-Only `PORT` is set — every other [env var](../reference/configuration.md)
-runs at its code default in production. Orphan cleanup needs no launcher
-help: the supervisor reaps any stale listener on the engine port before its
-first spawn, and the gateway tears its engine child down on SIGTERM/SIGINT.
-
-The gateway itself is plain HTTP on loopback. Whatever terminates TLS in
-front of it has to stream responses unbuffered — SSE completions will
-otherwise arrive in bursts or not at all — and that is the one requirement
-the gateway places on its fronting proxy.
+Orphan cleanup needs no launcher help: the supervisor reaps any stale
+listener on the engine port before its first spawn, and the gateway tears
+its engine child down on SIGTERM/SIGINT. The gateway itself is plain HTTP on
+loopback; whatever terminates TLS in front of it has to stream responses
+unbuffered, or SSE completions arrive in bursts or not at all — the one
+requirement the gateway places on its fronting proxy.
 
 ## Verify
 
@@ -97,29 +113,46 @@ arrives.)
 
 ## Operating it
 
-- **Manual restart** (the escape hatch when you don't want a full apply):
+- **Update.** `bundle install` is load-bearing and must run *before* the
+  restart — a checkout whose gems the running process hasn't loaded will
+  crash-loop under `KeepAlive`:
+
+  ```sh
+  cd ~/src/space-inference-gateway && git pull && bundle install
+  launchctl kickstart -k gui/$(id -u)/com.slushsystems.space-inference-gateway
+  ```
+
+- **Restart** (the escape hatch when nothing changed):
 
   ```sh
   launchctl kickstart -k gui/$(id -u)/com.slushsystems.space-inference-gateway
   ```
 
-  First-time registration, if the agent was never loaded:
-  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.slushsystems.space-inference-gateway.plist`.
+- **Stop it, and keep it stopped.** `KeepAlive` means a killed gateway
+  respawns instantly and lazily reloads an engine on the next request —
+  wrong while measuring a model that can exhaust memory. The
+  [launchd-vs-nohup](../reference/configuration.md#launchd-vs-nohup) recipe
+  in the configuration reference covers bootout/disable and running the
+  same launcher under `nohup`.
 
 - **Logs.** Gateway stdout/stderr:
-  `~/Library/Logs/space-inference-gateway.log`. Each engine child gets its own
-  file: `~/Library/Logs/space-inference-gateway/<alias>.log` (dots in the
-  alias become underscores — spawn output, model load progress, per-request
-  engine logs).
+  `~/Library/Logs/space-inference-gateway.log`. Each engine child gets its
+  own file: `~/Library/Logs/space-inference-gateway/<alias>.log` (dots in
+  the alias become underscores — spawn output, model load progress,
+  per-request engine logs).
 
-- **Swapping the served model.** `POST /v1/load` with any registered alias;
-  the supervisor stops the running child (verified), spawns the new one, and
+- **Swap the served model.** `POST /v1/load` with any registered alias; the
+  supervisor stops the running child (verified), spawns the new one, and
   gates on `/health`. Every alias shares port 8080 — this is a swap, never a
   second concurrent engine. Swap while a generation is in flight and you get
   a `409 model_busy`.
 
 ## Common pitfalls
 
+- **`launchctl` answers `125: Domain does not support specified action`.**
+  The `gui/$(id -u)` domain is only reachable from a login-session shell;
+  an SSH session or agent context can't address it. Run `launchctl` from a
+  terminal on the box.
 - **Orphaned engine child holding `:8080` after a hard crash.** Handled
   automatically: the supervisor reaps any pre-existing listener on the engine
   port (via `lsof`, engine-agnostic) before its first spawn, and confirms the
@@ -129,7 +162,7 @@ arrives.)
   plus the `/health` readiness poll — up to the model's readiness budget:
   120 s default, 600 s for the 100 GB-class mlx-vlm arms, 900 s for the
   flash-next fleet (whose cold load is a minute even from a warm page cache).
-  Preload with `POST /v1/load` after deploys.
+  Preload with `POST /v1/load` after a restart.
 - **A `tf-` alias 504s on every load after a TensorFold upgrade.** TensorFold
   checks quant mode and tensor shape at *serve* time (`tensorfold info`
   validates only the index), and the registry's `tf-` arms are qualified

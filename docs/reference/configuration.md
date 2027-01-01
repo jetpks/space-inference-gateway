@@ -290,8 +290,8 @@ zombied child dooms in-flight generations anyway). Restarts appear in
 
 | Path | What |
 |---|---|
-| `~/src/space-inference-gateway` | runtime checkout (Ansible-managed) |
-| `~/src/space-inference-gateway/run-gateway.sh` | launcher (templated; sets `PORT=9292`) |
+| `~/src/space-inference-gateway` | runtime checkout |
+| `~/src/space-inference-gateway/run-gateway.sh` | launcher (gitignored; sets `PORT=9292`) — contents in the [deploy how-to](../how-to/deploy-on-the-studio.md#2-the-launcher) |
 | `~/Library/LaunchAgents/com.slushsystems.space-inference-gateway.plist` | launchd agent — installed, but see below |
 | `~/Library/Logs/space-inference-gateway.log` | gateway stdout/stderr under launchd |
 | `~/Library/Logs/space-inference-gateway-nohup.log` | gateway stdout/stderr under nohup |

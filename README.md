@@ -89,7 +89,7 @@ Organized by the [Diátaxis](https://diataxis.fr) framework:
 |---|---|
 | Learn by doing — first end-to-end run | [Tutorial](docs/tutorial.md) |
 | Install the dependencies (brew, mise, venvs, tensorfold) | [How-to: install dependencies](docs/how-to/install-dependencies.md) |
-| Deploy on the studio (Ansible + launchd) | [How-to: deploy on the studio](docs/how-to/deploy-on-the-studio.md) |
+| Run it on the studio under launchd | [How-to: deploy on the studio](docs/how-to/deploy-on-the-studio.md) |
 | Point clients (pi, opencode) at it | [How-to: connect clients](docs/how-to/connect-clients.md) |
 | Add a model, pick an engine, tune concurrency | [How-to: add & tune models](docs/how-to/add-and-tune-models.md) |
 | Look up an endpoint, status code, or streaming rule | [Reference: HTTP API](docs/reference/http-api.md) |

@@ -201,6 +201,6 @@ an admission guard that refused rather than hung. That's the whole idea.
 From here:
 
 - Wire up your real clients: [connect clients](how-to/connect-clients.md).
-- Put it behind TLS under launchd: [deploy on the studio](how-to/deploy-on-the-studio.md).
+- Run it on the studio under launchd: [deploy on the studio](how-to/deploy-on-the-studio.md).
 - Register your own models: [add & tune models](how-to/add-and-tune-models.md).
 - Understand why it's shaped this way: [architecture](explanation/architecture.md).

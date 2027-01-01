@@ -9,6 +9,12 @@
   is no longer used; clients connect to the gateway's URL directly. Its
   how-to, the architecture explanation's TCC-gate section, and the open item
   to vendor it went with it.
+- **Ansible deploy retired (unused as of 2027-01).** The ansible-pull
+  playbook that landed 2026-07 (`deploy/run.sh` + `deploy/ansible/`:
+  Ruby, venvs, the launchd agent, and a Caddy edge) is no longer the deploy
+  path. The how-tos now describe the production shape directly — the
+  runtime checkout, `run-gateway.sh`, and the launchd plist — and the
+  playbook is undocumented.
 - **2026-12 — tensorfold fleet.** The `tensorfold` engine (Zig, serves MLX
   checkpoints from the HF cache with no Python) joined the supervisor's
   engine set (2026-11-21) and became the current serving frontier: the
@@ -63,17 +69,9 @@
   vision models. `ErrorRelay::Oai` and the `spec/fixtures/llamacpp/`
   captures were deliberately retained so a future llama-server registry
   entry works again without archaeology.
-- **2026-07 — Ansible deploy.** `deploy/run.sh` → `ansible-pull` replaced the
-  rsync + manual-launchctl workflow. See
-  [deploy/ansible/README.md](deploy/ansible/README.md).
 
 ## Open
 
-- **TensorFold is outside the playbook.** `brew install
-  ashhart/tensorfold/tensorfold` is a manual step on a new box and a manual
-  upgrade; the `tf-` arms are qualified against specific TF releases (the
-  registry comments say which). The playbook should install it and the
-  registry (or a role default) should pin the release.
 - **Gemspec `spec.files` omits `config/models.yml`** even though
   `ModelRegistry::DEFAULT_CONFIG_PATH` points into the gem. Harmless while we
   run from a checkout; wrong the day the gem is installed standalone.
@@ -81,10 +79,10 @@
   `model` is always the request's registered alias; the constant is read
   but never reaches a 2xx body. Remove it (and the `effective_model`
   fallback) once nothing external sets it.
-- **The `mlx` engine has no registered user.** `~/.venv-vllm-metal` is
-  provisioned by the playbook for an engine with zero aliases. Keep it
-  (it's the fallback for architectures mlx-vlm doesn't implement) or drop
-  the venv from the playbook — but decide.
+- **The `mlx` engine has no registered user.** `install-dependencies` walks
+  through provisioning `~/.venv-vllm-metal` for an engine with zero aliases.
+  Keep it (it's the fallback for architectures mlx-vlm doesn't implement) or
+  drop the engine and the venv — but decide.
 - **No context-window knob outside tensorfold.** The llama.cpp-era `ctx`/
   `parallel` tuning has no mlx/optiq analogue exposed in the registry;
   `extra_args` is the escape hatch. Tensorfold has `context:`. Add
