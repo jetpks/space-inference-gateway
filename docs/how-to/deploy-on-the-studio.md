@@ -1,9 +1,9 @@
 # How-to: deploy on the studio
 
-Deploy the gateway and its Caddy TLS edge on `studio.slush.systems` (macOS,
-user-level launchd — no root, no `become`). The whole deploy is one Ansible
-playbook; the [manual prerequisites](install-dependencies.md) (Homebrew
-packages, the 1Password token file, TensorFold) must exist first.
+Deploy the gateway on `studio.slush.systems` (macOS, user-level launchd —
+no root, no `become`). The whole deploy is one Ansible playbook; the
+[manual prerequisites](install-dependencies.md) (Homebrew packages,
+TensorFold) must exist first.
 
 ## Deploy
 
@@ -34,24 +34,26 @@ roll out. Details of the machinery are in
 - Overrides: `GATEWAY_REPO=…` for the repo URL, `ANSIBLE_EXTRA='-e k=v'` for
   extra vars.
 
-An apply converges, in order: Homebrew `PATH` in `~/.zprofile` → `op` CLI
-verified → Ruby 4.0 via mise (resolves to the `.ruby-version` floor,
-4.0.10) → git pull of `~/src/space-inference-gateway` → **`bundle install`**
-(load-bearing: always before a gateway restart) → engine venvs
-(`~/.venv-optiq`, `~/.venv-vllm-metal`, `~/.venv-mlx-vlm`) → HF cache dir
-and the MTP drafter pre-fetch → gateway launchd agent → xcaddy build + Caddy
-launchd agent. Restarts only fire on change, via handlers.
+An apply converges, in order: Homebrew `PATH` in `~/.zprofile` → Ruby 4.0
+via mise (resolves to the `.ruby-version` floor, 4.0.10) → git pull of
+`~/src/space-inference-gateway` → **`bundle install`** (load-bearing: always
+before a gateway restart) → engine venvs (`~/.venv-optiq`,
+`~/.venv-vllm-metal`, `~/.venv-mlx-vlm`) → HF cache dir and the MTP drafter
+pre-fetch → gateway launchd agent. Restarts only fire on change, via
+handlers. (The playbook then also provisions a TLS reverse proxy in front of
+the gateway on `:443`; that is the proxy's concern and is documented only in
+the playbook's README.)
 
 ## What ends up running
 
-Two launchd user agents, both `RunAtLoad` + `KeepAlive`:
+One launchd user agent, `RunAtLoad` + `KeepAlive`:
 
-| | gateway | caddy |
-|---|---|---|
-| label | `com.slushsystems.space-inference-gateway` | `com.slushsystems.caddy` |
-| runs | `~/src/space-inference-gateway/run-gateway.sh` | `~/.config/caddy/run-caddy.sh` |
-| listens | `127.0.0.1:9292` | `:443` |
-| log | `~/Library/Logs/space-inference-gateway.log` | `~/Library/Logs/caddy.log` |
+| | |
+|---|---|
+| label | `com.slushsystems.space-inference-gateway` |
+| runs | `~/src/space-inference-gateway/run-gateway.sh` |
+| listens | `127.0.0.1:9292` |
+| log | `~/Library/Logs/space-inference-gateway.log` |
 
 **`run-gateway.sh`** (templated by the playbook) puts the mise Ruby and
 Homebrew on `PATH` explicitly (launchd provides no login shell), exports
@@ -61,24 +63,24 @@ runs at its code default in production. Orphan cleanup needs no launcher
 help: the supervisor reaps any stale listener on the engine port before its
 first spawn, and the gateway tears its engine child down on SIGTERM/SIGINT.
 
-**`run-caddy.sh`** sources `~/.config/secret/op` and fetches the DigitalOcean
-key via `op read` before exec'ing `~/caddy-build/caddy`. One trap worth
-knowing: `PATH` must include `/opt/homebrew/bin` **before** the `op read`
-call — launchd starts agents with a minimal `PATH` where `op` isn't
-resolvable, and exporting the key before fixing `PATH` silently sets it
-empty, after which Caddy gets 401s from DigitalOcean.
-
-**The Caddyfile** path-routes the domain: `/v1/*` and `/metrics` reverse-proxy
-to `127.0.0.1:9292` with `flush_interval -1` (no buffering, so streaming
-completions flow), and everything else falls through to a
-`~/.config/caddy/caddy.d/*.caddy` glob import for other apps on the box.
+The gateway itself is plain HTTP on loopback. Whatever terminates TLS in
+front of it has to stream responses unbuffered — SSE completions will
+otherwise arrive in bursts or not at all — and that is the one requirement
+the gateway places on its fronting proxy.
 
 ## Verify
 
+Direct, on the studio:
+
 ```sh
-curl -s https://studio.slush.systems/v1/models | jq          # TLS edge → gateway
-curl -s https://studio.slush.systems/metrics | grep sig_child_up
+curl -s http://127.0.0.1:9292/v1/models | jq
 launchctl print gui/$(id -u)/com.slushsystems.space-inference-gateway | grep state
+```
+
+Then from a client, through whatever fronts it:
+
+```sh
+curl -s https://studio.slush.systems/v1/models | jq
 ```
 
 Then take the cold start off the first real request by loading whichever
@@ -99,17 +101,16 @@ arrives.)
 
   ```sh
   launchctl kickstart -k gui/$(id -u)/com.slushsystems.space-inference-gateway
-  launchctl kickstart -k gui/$(id -u)/com.slushsystems.caddy
   ```
 
-  First-time registration, if an agent was never loaded:
-  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`.
+  First-time registration, if the agent was never loaded:
+  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.slushsystems.space-inference-gateway.plist`.
 
 - **Logs.** Gateway stdout/stderr:
   `~/Library/Logs/space-inference-gateway.log`. Each engine child gets its own
   file: `~/Library/Logs/space-inference-gateway/<alias>.log` (dots in the
   alias become underscores — spawn output, model load progress, per-request
-  engine logs). Caddy/ACME: `~/Library/Logs/caddy.log`.
+  engine logs).
 
 - **Swapping the served model.** `POST /v1/load` with any registered alias;
   the supervisor stops the running child (verified), spawns the new one, and
@@ -124,10 +125,6 @@ arrives.)
   port (via `lsof`, engine-agnostic) before its first spawn, and confirms the
   port is released before starting a successor. If you ever see a persistent
   502 anyway, check `lsof -i tcp:8080` by hand.
-- **Empty 200s through the edge.** Caddy matches the HTTP `Host` header, not
-  just SNI — a client (or hand-rolled forwarder) that doesn't send
-  `Host: studio.slush.systems` gets a 200 with no body. The
-  [loopback shim](connect-clients.md) rewrites `Host` for exactly this reason.
 - **First request hangs a minute or more.** That's the lazy engine spawn
   plus the `/health` readiness poll — up to the model's readiness budget:
   120 s default, 600 s for the 100 GB-class mlx-vlm arms, 900 s for the
@@ -140,5 +137,3 @@ arrives.)
   `config/models.yml` and the engine log; the usual fix is `tensorfold pull`
   of the repack the comment names, or rolling TF back to the qualified
   release.
-- **Caddy up but certs failing.** Almost always the empty-`DIGITAL_OCEAN_API_KEY`
-  trap above, or a stale token in 1Password — check `~/Library/Logs/caddy.log`.

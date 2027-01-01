@@ -7,7 +7,7 @@ the [reference](../reference/http-api.md).
 
 ## The problem
 
-Running a local LLM for daily use with pi and opencode hits three walls at
+Running a local LLM for daily use with pi and opencode hits two walls at
 once:
 
 1. **Reasoning leaks into content.** Local engines emit chain-of-thought
@@ -18,32 +18,27 @@ once:
    responses strictly (opencode validates with zod; pi parses the streaming
    grammar exactly). "OpenAI-compatible" engines bolt on extra fields, ship
    every delta key as an explicit `null`, and shape errors as bare strings.
-3. **The LAN is privacy-gated.** macOS blocks signed CLI binaries from
-   reaching a private-IP host, so the clients can't even connect to the
-   studio directly.
-
-The gateway solves 1 and 2 in one place — a normalization proxy — so no
-client needs a per-client workaround. Problem 3 is structural to macOS and
-solved with a loopback shim (below), not by the proxy.
+The gateway solves both in one place — a normalization proxy — so no client
+needs a per-client workaround.
 
 ## The serving path
 
 ```
 pi / opencode
-   → 127.0.0.1 loopback TLS shim         (laptop; Apple python3)
-   → studio.slush.systems:443            (Caddy; LE cert via DNS-01/DigitalOcean)
-   → space-inference-gateway :9292       (this gem; Falcon)
-   → tensorfold / mlx_vlm.server / optiq (Apple-silicon engines; spawned & supervised)
+   → https://studio.slush.systems         (a TLS reverse proxy in front — not part of this gem)
+   → space-inference-gateway :9292        (this gem; Falcon)
+   → tensorfold / mlx_vlm.server / optiq  (Apple-silicon engines; spawned & supervised)
 ```
 
 Each hop earns its place:
 
-- **The loopback shim** exists only to defeat the macOS LAN gate (see below).
-- **Caddy** terminates TLS with a real, auto-renewing certificate. ACME
-  DNS-01 + DigitalOcean + auto-renew is a solved problem — we use Caddy
-  (built with the `caddy-dns/digitalocean` plugin via `xcaddy`) rather than
-  hand-rolling ACME in Ruby. Ruby is reserved for the custom normalization
-  logic.
+- **The TLS proxy** is solved-problem infrastructure and out of scope here.
+  The gateway binds plain HTTP on loopback and is indifferent to what fronts
+  it (nothing, in the tutorial) beyond one requirement: responses must be
+  streamed unbuffered, or SSE completions arrive in bursts or not at all.
+- **The gateway** is the only bespoke component: serve the OpenAI wire and
+  own the model lifecycle. Ruby is reserved for the custom normalization
+  logic, not for TLS.
 - **The gateway** is the only bespoke component: serve the OpenAI wire and
   own the model lifecycle.
 - **The engine** does the inference. The gateway supervises it as a child
@@ -295,25 +290,6 @@ exist purely to keep long generations alive and observable:
   `Async::Task.current` doesn't exist. `IO.select` works in any fiber on the
   scheduler's thread; an `Async::Notification` wouldn't.
 
-## Why a loopback shim — the TCC gate {#the-tcc-gate}
-
-macOS Tahoe's Local Network privacy gate keys on the **destination IP being
-private**. `studio.slush.systems` resolves to a LAN address, so the signed
-`pi` binary is blocked regardless of hostname or TLS — the reverse proxy
-does **not** fix this. Two facts make the shim work:
-
-- **Loopback (`127.0.0.1`) is exempt.** Client → shim plaintext is fine.
-- **The exemption is per-binary-identity, and Apple-platform binaries are
-  exempt** on the LAN. `/usr/bin/python3` qualifies; a Ruby/mise forwarder
-  would itself be gated.
-
-So the shim is `forward_tls.py` — stdlib-only (so it runs under the system
-`python3`), HTTP-aware, keep-alive, SSE-streaming. It rewrites the request
-`Host:` to `studio.slush.systems` (Caddy matches on the HTTP `Host` header,
-not just SNI — a mismatched Host yields an empty 200) and originates TLS to
-`:443`. The clients talk plaintext to loopback; the shim carries the bytes,
-encrypted, across the VLAN. This is the one piece that can't move to Ruby.
-
 ## Concurrency model: fibers, not threads
 
 Everything async-owned is cooperative concurrency on fibers (`async`,
@@ -338,8 +314,6 @@ declarative Ruby with the type/coercion boilerplate pushed to the edges.
   removed (2026-10 — BRIEF §2); if a non-OpenAI-wire client is ever needed
   it becomes a `fast-messages` sibling gem in the fast-llm monorepo, not
   in-gateway translation.
-- **Rewriting the Python shim in Ruby.** It can't be — the TCC exemption is
-  per-binary (see above).
 - **Context-window tuning as a first-class key.** The llama.cpp-era `ctx`
   knob has no mlx-family analogue; `context:` exists only for tensorfold
   (which has `--context`), and `extra_args` is the escape hatch elsewhere.

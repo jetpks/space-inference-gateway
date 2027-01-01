@@ -1,7 +1,7 @@
 # Reference: HTTP API
 
 Exact request/response contracts. Base URL in production:
-`https://studio.slush.systems` (Caddy → gateway on `127.0.0.1:9292`); local
+`https://studio.slush.systems` (TLS fronted → gateway on `127.0.0.1:9292`); local
 dev: `http://localhost:3001`. All bodies are JSON. **No authentication** — any
 bearer token or API key sent is ignored; the VLAN plus TLS is the boundary.
 

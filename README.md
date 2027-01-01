@@ -8,14 +8,12 @@ every response to the strict schema OpenAI clients parse.
 
 ```
 pi / opencode
-   → 127.0.0.1:3001 loopback TLS shim     (laptop; Apple python3, TCC-exempt)
-   → studio.slush.systems:443             (Caddy, Let's Encrypt cert, DNS-01/DigitalOcean)
+   → https://studio.slush.systems         (a TLS reverse proxy in front — not part of this gem)
    → space-inference-gateway :9292        (this gem — Falcon; OpenAI wire)
    → tensorfold / mlx_vlm.server / optiq  (Apple-silicon engines; spawned & supervised)
 ```
 
-The gateway is the box you build and run. Caddy and the loopback shim are
-solved-problem infrastructure documented in the how-to guides.
+The gateway is the box you build and run.
 
 ## What it does
 
@@ -91,7 +89,7 @@ Organized by the [Diátaxis](https://diataxis.fr) framework:
 |---|---|
 | Learn by doing — first end-to-end run | [Tutorial](docs/tutorial.md) |
 | Install the dependencies (brew, mise, venvs, tensorfold) | [How-to: install dependencies](docs/how-to/install-dependencies.md) |
-| Deploy on the studio (Ansible + launchd + Caddy) | [How-to: deploy on the studio](docs/how-to/deploy-on-the-studio.md) |
+| Deploy on the studio (Ansible + launchd) | [How-to: deploy on the studio](docs/how-to/deploy-on-the-studio.md) |
 | Point clients (pi, opencode) at it | [How-to: connect clients](docs/how-to/connect-clients.md) |
 | Add a model, pick an engine, tune concurrency | [How-to: add & tune models](docs/how-to/add-and-tune-models.md) |
 | Look up an endpoint, status code, or streaming rule | [Reference: HTTP API](docs/reference/http-api.md) |
@@ -102,7 +100,7 @@ Organized by the [Diátaxis](https://diataxis.fr) framework:
 
 ## Status
 
-Deployed and working: TLS-terminated local inference that pi and opencode
-consume with no per-client workarounds. The gateway supervises the engine
-child directly — today the default alias is an mlx-vlm arm and the fleet's
-recent work runs on tensorfold; nothing else is in the serving path.
+Deployed and working: local inference that pi and opencode consume with no
+per-client workarounds. The gateway supervises the engine child directly;
+there is no orchestrator and no translation layer between client and engine
+beyond the gateway itself.

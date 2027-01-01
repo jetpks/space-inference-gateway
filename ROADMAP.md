@@ -2,6 +2,13 @@
 
 ## Recently landed (context)
 
+- **Loopback shim retired (unused as of 2027-01).** The laptop-side
+  `forward_tls.py` — a stdlib-only Python forwarder that exploited the macOS
+  Local Network privacy gate's exemptions (loopback destinations and
+  Apple-platform binaries) to carry `pi`/`opencode` traffic across the VLAN —
+  is no longer used; clients connect to the gateway's URL directly. Its
+  how-to, the architecture explanation's TCC-gate section, and the open item
+  to vendor it went with it.
 - **2026-12 — tensorfold fleet.** The `tensorfold` engine (Zig, serves MLX
   checkpoints from the HF cache with no Python) joined the supervisor's
   engine set (2026-11-21) and became the current serving frontier: the
@@ -67,9 +74,6 @@
   upgrade; the `tf-` arms are qualified against specific TF releases (the
   registry comments say which). The playbook should install it and the
   registry (or a role default) should pin the release.
-- **Vendor `forward_tls.py`.** The connect-clients guide installs the loopback
-  shim from outside the repo; there is no canonical versioned copy. It belongs
-  in-repo (not in the gem — it must run under `/usr/bin/python3` on the laptop).
 - **Gemspec `spec.files` omits `config/models.yml`** even though
   `ModelRegistry::DEFAULT_CONFIG_PATH` points into the gem. Harmless while we
   run from a checkout; wrong the day the gem is installed standalone.

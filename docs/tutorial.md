@@ -2,8 +2,7 @@
 
 By the end of this page you will have the gateway running locally, supervising
 a real `mlx_vlm.server`, and answering OpenAI-wire requests — including
-separated reasoning. Everything happens on one machine; no Caddy, no shim, no
-deploy.
+separated reasoning. Everything happens on one machine — no deploy.
 
 ## What you need
 
