@@ -9,12 +9,12 @@
   is no longer used; clients connect to the gateway's URL directly. Its
   how-to, the architecture explanation's TCC-gate section, and the open item
   to vendor it went with it.
-- **Ansible deploy retired (unused as of 2027-01).** The ansible-pull
-  playbook that landed 2026-07 (`deploy/run.sh` + `deploy/ansible/`:
-  Ruby, venvs, the launchd agent, and a Caddy edge) is no longer the deploy
-  path. The how-tos now describe the production shape directly — the
-  runtime checkout, `run-gateway.sh`, and the launchd plist — and the
-  playbook is undocumented.
+- **Ansible deploy removed (2027-01).** The ansible-pull playbook that
+  landed 2026-07 (`deploy/run.sh` + `deploy/ansible/`: Ruby, venvs, the
+  launchd agent, and a Caddy edge) fell out of use and is deleted. The
+  how-tos describe the production shape directly — the runtime checkout,
+  the committed `run-gateway.sh`, and the launchd plist. The playbook's
+  last contents are in git history at `dea294d`.
 - **2026-12 — tensorfold fleet.** The `tensorfold` engine (Zig, serves MLX
   checkpoints from the HF cache with no Python) joined the supervisor's
   engine set (2026-11-21) and became the current serving frontier: the
