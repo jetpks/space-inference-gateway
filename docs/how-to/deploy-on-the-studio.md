@@ -1,9 +1,9 @@
 # How-to: deploy on the studio
 
-Run the gateway on `studio.slush.systems` under launchd: a runtime checkout,
-a launcher script, and one user agent with `KeepAlive`. User-level — no
-root — and no automation: three files put in place once, then left alone.
-The [dependencies](install-dependencies.md) must exist first.
+Run the gateway on `studio.slush.systems` under launchd: a runtime checkout
+and one user agent with `KeepAlive`. User-level — no root — and no
+automation: a clone, a plist, and that's it. The
+[dependencies](install-dependencies.md) must exist first.
 
 ## 1. The runtime checkout
 
@@ -14,22 +14,23 @@ cd ~/src/space-inference-gateway && bundle install
 
 ## 2. The launcher
 
-`~/src/space-inference-gateway/run-gateway.sh` (the path is gitignored, so
-it survives `git pull`):
+`run-gateway.sh` at the repo root comes with the checkout — nothing to
+write:
 
 ```sh
 #!/bin/bash
 export PORT=9292
 RUBYBIN="$HOME/.local/share/mise/installs/ruby/4.0/bin"
 export PATH="$RUBYBIN:/opt/homebrew/bin:/usr/sbin:/sbin:/usr/bin:/bin"
-cd "$HOME/src/space-inference-gateway" || exit 1
+cd "$(dirname "$0")" || exit 1
 exec env -u RUBYOPT bundle exec ruby bin/space-inference-gateway
 ```
 
-`chmod +x` it. Every line earns its place: launchd provides no login shell,
-so the mise Ruby (`4.0` is the prefix symlink — stable across patch
-releases) and Homebrew go on `PATH` explicitly; `env -u RUBYOPT` clears any
-inherited `RUBYOPT`; and `PORT=9292` is the only
+Every line earns its place: launchd provides no login shell, so the mise
+Ruby (`4.0` is the prefix symlink — stable across patch releases) and
+Homebrew go on `PATH` explicitly; `cd "$(dirname "$0")"` lands in the
+checkout wherever it lives, so the same script works by hand; `env -u
+RUBYOPT` clears any inherited `RUBYOPT`; and `PORT=9292` is the only
 [env var](../reference/configuration.md#environment-variables) production
 sets — every other one runs at its code default.
 
