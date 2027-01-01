@@ -3,7 +3,7 @@
 Deploy the gateway and its Caddy TLS edge on `studio.slush.systems` (macOS,
 user-level launchd — no root, no `become`). The whole deploy is one Ansible
 playbook; the [manual prerequisites](install-dependencies.md) (Homebrew
-packages, the 1Password token file) must exist first.
+packages, the 1Password token file, TensorFold) must exist first.
 
 ## Deploy
 
@@ -35,11 +35,12 @@ roll out. Details of the machinery are in
   extra vars.
 
 An apply converges, in order: Homebrew `PATH` in `~/.zprofile` → `op` CLI
-verified → Ruby 4.0.5 via mise → git pull of `~/src/space-inference-gateway`
-→ **`bundle install`** (load-bearing: always before a gateway restart) →
-engine venvs (`~/.venv-optiq`, `~/.venv-vllm-metal`) → gateway launchd agent →
-HF cache dir → xcaddy build + Caddy launchd agent. Restarts only fire on
-change, via handlers.
+verified → Ruby 4.0 via mise (resolves to the `.ruby-version` floor,
+4.0.10) → git pull of `~/src/space-inference-gateway` → **`bundle install`**
+(load-bearing: always before a gateway restart) → engine venvs
+(`~/.venv-optiq`, `~/.venv-vllm-metal`, `~/.venv-mlx-vlm`) → HF cache dir
+and the MTP drafter pre-fetch → gateway launchd agent → xcaddy build + Caddy
+launchd agent. Restarts only fire on change, via handlers.
 
 ## What ends up running
 
@@ -80,12 +81,17 @@ curl -s https://studio.slush.systems/metrics | grep sig_child_up
 launchctl print gui/$(id -u)/com.slushsystems.space-inference-gateway | grep state
 ```
 
-Then take the cold start off the first real request:
+Then take the cold start off the first real request by loading whichever
+alias the box should wake up serving:
 
 ```sh
 curl -s -X POST https://studio.slush.systems/v1/load \
-  -H 'content-type: application/json' -d '{"model":"qwen3-27b-optiq"}'
+  -H 'content-type: application/json' -d '{"model":"qwen3.8-27b-mxfp8-concurrent1"}'
 ```
+
+(The registry's `default:` is what a request naming *that* alias gets; an
+explicit load is what puts a model in memory before the first client
+arrives.)
 
 ## Operating it
 
@@ -101,9 +107,15 @@ curl -s -X POST https://studio.slush.systems/v1/load \
 
 - **Logs.** Gateway stdout/stderr:
   `~/Library/Logs/space-inference-gateway.log`. Each engine child gets its own
-  file: `~/Library/Logs/space-inference-gateway/<alias>.log` (spawn output,
-  model load progress, per-request engine logs). Caddy/ACME:
-  `~/Library/Logs/caddy.log`.
+  file: `~/Library/Logs/space-inference-gateway/<alias>.log` (dots in the
+  alias become underscores — spawn output, model load progress, per-request
+  engine logs). Caddy/ACME: `~/Library/Logs/caddy.log`.
+
+- **Swapping the served model.** `POST /v1/load` with any registered alias;
+  the supervisor stops the running child (verified), spawns the new one, and
+  gates on `/health`. Every alias shares port 8080 — this is a swap, never a
+  second concurrent engine. Swap while a generation is in flight and you get
+  a `409 model_busy`.
 
 ## Common pitfalls
 
@@ -116,9 +128,17 @@ curl -s -X POST https://studio.slush.systems/v1/load \
   just SNI — a client (or hand-rolled forwarder) that doesn't send
   `Host: studio.slush.systems` gets a 200 with no body. The
   [loopback shim](connect-clients.md) rewrites `Host` for exactly this reason.
-- **First request hangs ~a minute or more.** That's the lazy engine spawn
-  plus the `/health` readiness poll (up to the model's readiness budget —
-  120 s default, 300 s for the ≥100B entries). Preload with `POST /v1/load`
-  after deploys.
+- **First request hangs a minute or more.** That's the lazy engine spawn
+  plus the `/health` readiness poll — up to the model's readiness budget:
+  120 s default, 600 s for the 100 GB-class mlx-vlm arms, 900 s for the
+  flash-next fleet (whose cold load is a minute even from a warm page cache).
+  Preload with `POST /v1/load` after deploys.
+- **A `tf-` alias 504s on every load after a TensorFold upgrade.** TensorFold
+  checks quant mode and tensor shape at *serve* time (`tensorfold info`
+  validates only the index), and the registry's `tf-` arms are qualified
+  against specific TF releases. Read the alias's comment block in
+  `config/models.yml` and the engine log; the usual fix is `tensorfold pull`
+  of the repack the comment names, or rolling TF back to the qualified
+  release.
 - **Caddy up but certs failing.** Almost always the empty-`DIGITAL_OCEAN_API_KEY`
   trap above, or a stale token in 1Password — check `~/Library/Logs/caddy.log`.

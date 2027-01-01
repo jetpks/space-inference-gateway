@@ -14,77 +14,89 @@ bearer token or API key sent is ignored; the VLAN plus TLS is the boundary.
 | GET  | `/v1/load-progress` | readiness of the active child |
 | GET  | `/metrics` | Prometheus exposition ([metrics reference](metrics.md)) |
 
-Anything else: `404` with an OpenAI-shaped error body.
+Anything else — including the former `/v1/messages` — is `404` with an
+OpenAI-shaped error body. The gateway serves the OpenAI wire only.
 
 ## Model resolution
 
-Every generation request resolves its `model` field against the registry:
+Every generation request resolves its `model` field against the registry.
+Resolution is **strict** (since 2026-09-01):
 
 - **Known alias** → lazy auto-swap: if it isn't the active model, the gateway
   stops the current child and starts that one before serving (see the
   concurrency rules below).
-- **Unknown** → `404` with `code: "model_not_found"`. The alias is never
-  substituted.
+- **Unknown** → `404`, `invalid_request_error`, `param: "model"`,
+  `code: "model_not_found"`. The alias is never substituted.
 - **Absent or blank** → `400`, `invalid_request_error`, `param: "model"`.
 - The response's `model` field echoes the request's alias, which is always
   a registered one on a 2xx.
 
-`POST /v1/load` rejects unknown aliases as it always has (422).
+`POST /v1/load` rejects unknown aliases with `422`.
 
-### Why this is strict (changed 2026-09-01)
+### Why this is strict
 
 This used to fall back: an unknown or absent alias was served by whatever was
-running, on the argument that "real clients send their own model names
-which won't match your aliases." That turned out to be both a
-measurement hazard and a false premise.
+running, on the argument that "real clients send their own model names which
+won't match your aliases." That turned out to be both a measurement hazard
+and a false premise.
 
 The hazard: a request naming an unregistered alias got a **200 and a coherent
 completion from a different model**, with nothing in the response saying so.
-`effective_model` echoed `ADVERTISED_MODEL`, `resolve_mlx_entry` supplied the
-*default* alias's registry entry, and `rewrite_model_for_mlx` forwarded that
-entry's HF repo id upstream — so the requested alias, the echoed model and the
+The echoed `model`, the registry entry consulted for rewrites, and the
 weights that actually answered could all disagree at once. Measured
 2026-09-01: an eval sweep for an alias the running gateway predated wrote 19
-records answered by `Qwen3.8-27B-mxfp8` before it was caught in the engine log.
+records answered by a different checkpoint before it was caught in the
+engine log.
 
 The premise: clients are expected to pin every tier — foreground, background
 classifiers, subagents — to one registered alias, precisely so a background
 call cannot land on a different alias and thrash the single-flight supervisor.
-Real clients have been naming real aliases all along, and strictness *defends*
-that invariant: an unmapped tier fails loudly instead of silently swapping
-the child.
+Strictness *defends* that invariant: an unmapped tier fails loudly instead of
+silently swapping the child.
 
 ## POST /v1/chat/completions
 
-Standard OpenAI chat-completion request. Before forwarding to an mlx/optiq
-engine the gateway rewrites the request:
+Standard OpenAI chat-completion request. Before forwarding, the gateway
+rewrites it (the full list is in the
+[configuration reference](configuration.md#request-rewrites-the-gateway-applies));
+the ones a client will notice:
 
-- **mlx only:** the `model` field is replaced with the entry's HF repo id
-  (mlx validates the field and tries to fetch unknown names from HF).
+- **`mlx` / `mlx-vlm` only:** the `model` field is replaced with the entry's
+  HF repo id (both validate the field and try to fetch unknown names from
+  HF). `optiq` and `tensorfold` receive the alias as sent.
+- `max_completion_tokens` is folded into `max_tokens` when the latter is
+  absent (an explicit `max_tokens` always wins).
 - `developer`-role messages are normalized to `system`.
-- The entry's `stop_tokens` are merged into `stop` (de-duplicated).
+- `reasoning_effort` outside the alias's `reasoning_effort_values` is coerced
+  to the alias's declared fallback.
+- A random `seed` is injected when the client sent none.
 
 **Non-stream response** — a conformant `chat.completion` object, validated
 against a strict `dry-schema`. `choices[].message` carries `role`, `content`
 (`null` when the model emitted only reasoning), `refusal`, plus
 `reasoning_content` when reasoning was separated and `tool_calls` when
 present. `usage` is exactly `prompt_tokens` / `completion_tokens` /
-`total_tokens`. Engine extras are stripped.
+`total_tokens`, plus the upstream's `prompt_tokens_details` verbatim when it
+sent one (mlx-vlm's `cached_tokens`). A top-level `tensorfold` object, when a
+TensorFold upstream sends one, is forwarded verbatim as engine runtime
+metadata. Other engine extras are stripped.
 
 **Streaming** (`"stream": true`) — `text/event-stream` of
 `chat.completion.chunk` objects; reasoning arrives as `reasoning_content`
 deltas, text as `content` deltas, `tool_calls` deltas pass through verbatim,
-then a `finish_reason` chunk and `data: [DONE]`. All chunks share the
+then a `finish_reason` chunk, an optional terminal `choices: []` chunk
+carrying `usage` (when the client asked for `stream_options.include_usage`
+and the upstream sent it), and `data: [DONE]`. All chunks share the
 upstream's first chunk id.
 
 ## GET /v1/models
 
 ```json
 { "object": "list",
-  "data": [ { "id": "qwen3-27b-optiq", "object": "model", "created": 0, "owned_by": "local" }, … ] }
+  "data": [ { "id": "qwen3.8-27b-mxfp8-concurrent1", "object": "model", "created": 0, "owned_by": "local" }, … ] }
 ```
 
-One entry per registry alias, active or not.
+One entry per registry alias, active or not — in registry order.
 
 ## POST /v1/load
 
@@ -95,11 +107,15 @@ readiness budget: 120 s default, per-model `readiness_timeout`) — and
 returns:
 
 ```json
-{ "status": "loaded", "model_path": "mlx-community/Qwen3.6-27B-OptiQ-4bit" }
+{ "status": "loaded", "model_path": "mlx-community/Qwen3.8-27B-mxfp8" }
 ```
 
 `model_path` is the entry's HF repo id. Unknown alias → 422; swap refused
-while a generation is in flight → 409; readiness timeout → 504.
+while a generation is in flight (or a waiter is queued) → 409; readiness
+timeout → 504.
+
+A load that fails leaves nothing running: the child is stopped, the active
+alias cleared, and the next request lazy-loads again.
 
 ## POST /v1/unload
 
@@ -108,6 +124,9 @@ Body optional (a `model_path` is accepted and echoed). Stops the child:
 ```json
 { "status": "unloaded", "model_path": "…" }
 ```
+
+Unload is never refused for busyness — the in-flight generations and queued
+waiters die with the child and their bookkeeping is cleared.
 
 ## GET /v1/load-progress
 
@@ -128,17 +147,21 @@ progress; byte counts are placeholders):
   any waiter is queued) is refused with 409. The in-flight count is held
   for the *entire* stream lifetime — from stream open to the client closing
   the response body.
+- **`max_streams`** caps an alias's in-flight generations (default 1,
+  streaming and buffered alike). A request beyond the cap is **refused
+  promptly** with `429 at_capacity` — unless the alias declares a
+  `wait_depth`, in which case a *streaming* request may be held instead.
 - **The guarded wait queue** (`wait_depth`, `wait_timeout_s`): an alias may
   declare `wait_depth` (Integer ≥ 0, default 0) and `wait_timeout_s`
   (Integer > 0, default 900 s) in its registry entry. A streaming request
-  that would overflow the alias's `max_streams` is HELD rather than refused
-  while the alias's FIFO queue is below `wait_depth`: the request gets its
-  `200` + SSE headers immediately, receives `: keepalive` comment lines at
-  the ≤ 8 s cadence while it waits, and when a running generation ends the
-  head waiter is admitted (inside the same single-flight gate) and its
-  stream continues exactly as if it had been served immediately — same
-  bytes, same `data: [DONE]` ending. The default `wait_depth: 0` means no
-  behavior change: capacity overflow is the prompt refusal below.
+  that would overflow `max_streams` is HELD rather than refused while the
+  alias's FIFO queue is below `wait_depth`: the request gets its `200` + SSE
+  headers immediately, receives `: keepalive` comment lines at the ≤ 8 s
+  cadence while it waits, and when a running generation ends the head waiter
+  is admitted (inside the same single-flight gate) and its stream continues
+  exactly as if it had been served immediately — same bytes, same
+  `data: [DONE]` ending. The default `wait_depth: 0` means no behavior
+  change: capacity overflow is the prompt refusal.
 - **Every hold ends honestly**: a client that closes while waiting is
   abandoned (the queue shrinks, nothing is admitted); an engine teardown
   (unload, stop, zombie restart) drains every queue; a hold older than the
@@ -148,13 +171,13 @@ progress; byte counts are placeholders):
   `sig_wait_admissions_total` (`outcome` ∈ `admitted`/`abandoned`/
   `drained`/`expired`) and `sig_wait_hold_seconds`.
 - **Non-streaming requests never wait**: a buffered request has no
-  keepalive channel, so beyond the cap (and any queue) it is refused
-  immediately, exactly as before — waiting is SSE-only.
+  keepalive channel, so beyond the cap it is refused immediately — waiting
+  is SSE-only.
 - **SSE keepalive**: after 8 s of upstream silence the gateway emits a
   `: keepalive` comment line (SSE-legal; ignored by the OpenAI SDK decoders).
-  optiq can spend minutes in prompt prefill emitting zero
-  bytes; without this, client idle timers would abort the stream. The same
-  comment carries a held request through its wait.
+  Engines can spend minutes in prompt prefill emitting zero bytes; without
+  this, client idle timers (pi defaults to 300 s) would abort the stream.
+  The same comment carries a held request through its wait.
 - **Upstream timeouts**: a streaming open that receives no response headers
   within `UPSTREAM_HEADERS_TIMEOUT` (300 s) fails 504; a buffered call that
   times out with no response likewise. Both feed the
@@ -162,22 +185,27 @@ progress; byte counts are placeholders):
   Mid-stream, an idle gap over `UPSTREAM_IDLE_TIMEOUT` (1400 s) ends the
   stream; the SSE response is already 200, so the end is silent on the wire
   but counted as a 504 in `sig_upstream_errors_total`.
+- **Downstream close cancels the upstream.** Closing the client response
+  body closes the upstream connection first — the engine's
+  cancel-generation signal — so an abandoned stream stops costing decode.
 
 ## Status codes
 
 | Code | When | Body |
 |---|---|---|
 | 200 | success | per-endpoint shape above |
-| 404 | unknown path | `{"error":{"message":"Not found","type":"invalid_request_error"}}` |
+| 400 | `model` absent or blank on a generation request | `type: "invalid_request_error"`, `param: "model"` |
+| 404 | unknown path; unknown alias on a generation request | `type: "invalid_request_error"` (+ `code: "model_not_found"` for an alias) |
 | 409 | swap refused, generation in flight or waiters queued | `type: "model_busy"` |
 | 422 | unknown alias on explicit load | `type: "invalid_request_error"` |
 | 429 | at capacity: `max_streams` reached and the wait queue full (or the alias opted out with `wait_depth` 0, or a non-stream request) | `type: "rate_limit_error"`, `code: "at_capacity"` |
-| 502 | engine connection/spawn failure | `type: "upstream_error"` |
+| 502 | engine connection/spawn failure, or `POST /v1/load-progress` with no reachable child | `type: "upstream_error"` |
 | 504 | readiness or headers timeout | `type: "upstream_error"` |
 | 500 | gateway bug | `type: "internal_error"` |
 
 Engine-originated errors are relayed at their upstream status as conformant
 OpenAI error objects — `{"error":{"message","type"}}` with the type mapped
-from status (429 → `rate_limit_error`, 5xx → `api_error`, etc.). mlx's
-nonconformant `{"error": "<string>"}` bodies are detected and reshaped before
-relay.
+from status (401 → `authentication_error`, 403 → `permission_error`,
+429 → `rate_limit_error`, 529 → `overloaded_error`, 5xx → `api_error`, else
+`invalid_request_error`). mlx's nonconformant `{"error": "<string>"}` bodies
+are detected and reshaped before relay.

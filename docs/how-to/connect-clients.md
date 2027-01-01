@@ -90,11 +90,12 @@ bearer token (see [non-goals](../explanation/architecture.md#non-goals-deliberat
 
 Two operational notes for any client pointed at the gateway:
 
-- **Pin every tier to one alias.** The mlx-vlm supervisor is single-flight:
-  distinct aliases share port 8080 and swap the child process (4–7 s each).
-  Letting a background classifier or subagent tier land on a different alias
-  thrashes the supervisor mid-session. An unregistered alias is a 404 rather
-  than a silent fallback, so an unmapped tier fails loudly.
+- **Pin every tier to one alias.** The supervisor is single-flight: distinct
+  aliases share port 8080 and swap the child process (seconds to a minute
+  each, and the running model's prompt cache goes cold). Letting a
+  background classifier or subagent tier land on a different alias thrashes
+  the supervisor mid-session. An unregistered alias is a `404`, not a silent
+  fallback, so an unmapped tier fails loudly — which is the point.
 - **The Anthropic surface is gone.** The de-anthropic modernization removed
   `/v1/messages`; the gateway serves the OpenAI wire only. Anthropic-protocol
   clients (claude code and friends) need a translation proxy in front, or a
@@ -126,10 +127,11 @@ opencode reads its provider base URL from config, not the environment. In your
 ```
 
 opencode then hits `127.0.0.1:3001/v1/chat/completions`, which the shim
-carries to the studio. Use whatever alias you've registered (e.g.
-`qwen3-27b-optiq`, the current default, or `qwen3.8-flash-next-oq3`). Since
-2026-09-01 an unregistered id is a `404`, not a silent fallback — name an
-alias `GET /v1/models` lists (see the
+carries to the studio. Use whatever alias you've registered — the default
+alias is `qwen3.8-27b-mxfp8-concurrent1`; the flash-next fleet
+(`tf-qwen3.8-flash-next-4bit` and its `parallel*` siblings) is the current
+tensorfold serving point. Since 2026-09-01 an unregistered id is a `404`,
+not a silent fallback — name an alias `GET /v1/models` lists (see the
 [HTTP API reference](../reference/http-api.md#model-resolution)).
 
 ## 4. Use it
@@ -152,6 +154,12 @@ client-side parse errors.
 - **`pi` hangs or is blocked reaching the LAN.** You bypassed the shim
   (pointed `OPENAI_BASE_URL` at the studio directly). It must point at
   `127.0.0.1:3001`; only `/usr/bin/python3` may cross the LAN gate.
+- **`404 model_not_found`.** The client named an alias the registry doesn't
+  have — a typo, or a tier pinned to a retired alias. `curl
+  https://studio.slush.systems/v1/models` is the list.
+- **`429 at_capacity`.** The alias is at its `max_streams` and either has no
+  `wait_depth` or its queue is full. Either wait, or pin the tier to an
+  alias that declares a queue.
 - **TLS/cert errors.** Check the cert at the edge:
   `curl -sv https://studio.slush.systems/v1/models`. If the cert is bad, look
   at `~/Library/Logs/caddy.log` on the studio (ACME/DNS-01).

@@ -13,11 +13,21 @@ launchctl workflow; the operator-facing guide is
    automatically, so `run-caddy.sh` sources it to load the token before
    calling `op read 'op://...'`. The playbook does not create or read this
    file; it only verifies `op` is reachable.
-2. **HF model cache** — model artifacts live in `~/.cache/huggingface/hub`.
-   The playbook ensures the directory exists; the operator moves the actual
-   model files from the old user's cache (one-time, manual).
-3. **Ansible collections** — `ansible-galaxy collection install -r deploy/ansible/requirements.yaml`
-   (all are already present on `brew install ansible`).
+2. **TensorFold** — `brew install ashhart/tensorfold/tensorfold`. The
+   playbook does not install it (it's a Zig binary, not a venv), and every
+   `tf-` alias in `config/models.yml` points at `/opt/homebrew/bin/tensorfold`.
+3. **HF model cache** — model artifacts live in `~/.cache/huggingface/hub`.
+   The playbook ensures the directory exists and pre-fetches the MTP drafter
+   the default alias launches with; the served checkpoints themselves are
+   fetched by first load or by hand (`hf download` / `tensorfold pull`).
+
+## Ansible collections
+
+`deploy/ansible/requirements.yaml` lists `ansible.posix` and
+`community.general` for explicitness. Both ship with `brew install ansible`,
+which is how the studio gets them — no `ansible-galaxy collection install`
+step is needed on a Homebrew box. Run it only if your ansible came from
+somewhere else.
 
 ## How to apply
 
@@ -45,14 +55,19 @@ prepends `/opt/homebrew/bin` to PATH for non-interactive SSH, and pins
 |---|---|
 | Homebrew PATH | `/opt/homebrew/bin` added to `~/.zprofile` |
 | op CLI | verified on PATH; service-account token sourced at apply time from `~/.config/secret/op` (operator-managed) |
-| mise + Ruby | `ruby@4.0` (prefix — latest 4.0.x) installed and set as global via mise |
+| mise + Ruby | `ruby@4.0` (prefix — latest 4.0.x) installed and set as global via mise; the repo's `.ruby-version` (4.0.10) is the floor the gemspec enforces |
 | Gateway checkout | `~/src/space-inference-gateway` cloned/pulled each apply (runtime checkout; the playbook itself runs from the ansible-pull clone) |
 | bundle install | runs before every gateway restart (load-bearing guard) |
-| Gateway launchd agent | `com.slushsystems.space-inference-gateway` on port 9292, KeepAlive |
-| optiq venv | `~/.venv-optiq` with `mlx-optiq` (path matches `config/models.yml`) |
-| mlx venv | `~/.venv-vllm-metal` with `mlx-lm` (path matches `config/models.yml`) |
+| mlx-vlm venv | `~/.venv-mlx-vlm` with `mlx-vlm==0.7.10` — the engine the default alias and 20 others run on (path matches `config/models.yml`) |
+| MTP drafter | `mlx-community/Qwen3.8-27B-MTP-mxfp8` pre-fetched into the HF cache — a drafter that fails to load is silent, so it is provisioned before the first launch |
+| optiq venv | `~/.venv-optiq` with `mlx-optiq==0.3.5` (path matches `config/models.yml`) |
+| mlx venv | `~/.venv-vllm-metal` with `mlx-lm==0.31.3` (path matches `config/models.yml`; no alias currently uses it — see ROADMAP) |
 | HF cache dir | `~/.cache/huggingface/hub` created, ownership set |
+| Gateway launchd agent | `com.slushsystems.space-inference-gateway` on port 9292, KeepAlive |
 | Caddy | xcaddy build with DO plugin → `~/caddy-build/caddy`; `com.slushsystems.caddy` launchd agent on :443 |
+
+Not managed: TensorFold (above), the served checkpoints, and the
+`~/.config/secret/op` token file.
 
 ## Caddy vhost routing
 
